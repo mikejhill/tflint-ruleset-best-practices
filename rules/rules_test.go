@@ -414,9 +414,7 @@ resource "aws_s3_bucket" "extra" {
 `, true),
 		fmt.Sprintf("shared_module_create_gate:%d", n+11), fmt.Sprintf("shared_module_create_gate:%d", n+15),
 		fmt.Sprintf("shared_module_create_gate:%d", n+23), fmt.Sprintf("shared_module_create_gate:%d", n+31),
-		fmt.Sprintf("shared_module_create_gate:%d", n+36),
-		// negated and wrong_branch are both switched only by var.create.
-		fmt.Sprintf("shared_module_secondary_toggle:%d", n+23))
+		fmt.Sprintf("shared_module_create_gate:%d", n+36))
 }
 
 func TestOptionalFlagMustControlExistence(t *testing.T) {
@@ -761,6 +759,11 @@ check "health" {
     backend    = "s3"
     depends_on = [module.m]
   }
+
+  assert {
+    condition     = true
+    error_message = "unreachable"
+  }
 }
 `, false), "depends_on_undocumented:19", "remote_state_data_source:17")
 }
@@ -857,4 +860,139 @@ func TestPresenceRulesTrustJSONFiles(t *testing.T) {
 			t.Errorf("reported with JSON present: %v", runner.Issues)
 		}
 	}
+}
+
+// ---------------------------------------------------------------- review round 2
+
+func TestInstanceReferenceKeepsWholeDependsOn(t *testing.T) {
+	expect(t, run(t, `
+resource "terraform_data" "r" {
+  count = 2
+}
+
+locals {
+  first = terraform_data.r[0].id
+}
+
+resource "terraform_data" "direct" {
+  input = terraform_data.r[0].id
+
+  # Wait for every instance.
+  depends_on = [terraform_data.r]
+}
+
+resource "terraform_data" "via_local" {
+  input = local.first
+
+  # Wait for every instance.
+  depends_on = [terraform_data.r]
+}
+
+resource "terraform_data" "dup" {
+  # Ordering.
+  depends_on = [terraform_data.r[0], terraform_data.r[0]]
+}
+`, false), "depends_on_redundant:26")
+}
+
+func TestJSONOverrideSilencesRedundancy(t *testing.T) {
+	runner := helper.TestRunner(t, map[string]string{
+		"main.tf": `
+resource "terraform_data" "a" {}
+
+resource "terraform_data" "b" {
+  input = terraform_data.a.id
+
+  # Ordering.
+  depends_on = [terraform_data.a]
+}
+`,
+		"override.tf.json": `{"resource": {"terraform_data": {"b": {"input": "literal"}}}}`,
+	})
+	if err := NewDependsOnRedundantRule().Check(runner); err != nil {
+		t.Fatal(err)
+	}
+	if len(runner.Issues) != 0 {
+		t.Errorf("reported despite JSON override: %v", runner.Issues)
+	}
+}
+
+func TestEphemeralDependsOnNeedsDirectReference(t *testing.T) {
+	expect(t, run(t, `
+resource "aws_secretsmanager_secret" "s" {}
+
+locals {
+  id = aws_secretsmanager_secret.s.id
+}
+
+ephemeral "aws_secretsmanager_secret_version" "v" {
+  secret_id = local.id
+
+  # Open after the secret changes.
+  depends_on = [aws_secretsmanager_secret.s]
+}
+`, false))
+}
+
+func TestModuleCountOrdersWholeCall(t *testing.T) {
+	expect(t, run(t, `
+resource "terraform_data" "a" {}
+
+module "m" {
+  source = "./m"
+  count  = terraform_data.a.output == null ? 0 : 1
+
+  # Ordering.
+  depends_on = [terraform_data.a]
+}
+`, false), "depends_on_module:9", "depends_on_redundant:9")
+}
+
+func TestAlwaysOffGateDoesNotUseFlag(t *testing.T) {
+	withReadme(t, readme)
+	expect(t, run(t, sharedOK+`
+variable "create_unused" {
+  type     = bool
+  default  = true
+  nullable = false
+}
+
+resource "aws_s3_bucket" "never" {
+  count = 0
+}
+`, true), fmt.Sprintf("shared_module_create_flag:%d", sharedOKLines+2))
+}
+
+func TestSecondaryToggleUsesGateMeaning(t *testing.T) {
+	withReadme(t, readme)
+	n := sharedOKLines
+	expect(t, run(t, sharedOK+`
+variable "enabled" {
+  type    = bool
+  default = true
+}
+
+variable "create_extra" {
+  type     = bool
+  default  = true
+  nullable = false
+}
+
+resource "aws_iam_role" "switched" {
+  count = local.create && var.enabled ? 1 : 0
+}
+
+resource "aws_iam_role" "payload" {
+  for_each = local.create ? { only = var.create_extra } : {}
+}
+`, true), fmt.Sprintf("shared_module_create_flag:%d", n+7),
+		fmt.Sprintf("shared_module_secondary_toggle:%d", n+17))
+}
+
+func TestCountLengthInConditionalBranch(t *testing.T) {
+	expect(t, run(t, `
+resource "terraform_data" "many" {
+  count = var.enabled ? length(var.names) : 0
+}
+`, false), "count_from_length:3")
 }

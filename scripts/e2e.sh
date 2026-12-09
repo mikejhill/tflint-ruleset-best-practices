@@ -21,7 +21,7 @@ for dir in live/prod modules/queue; do
   fi
   jq -r --arg d "$dir" '.issues[] |
     (.range.filename | gsub("\\\\"; "/") | sub("^\\./"; "") | if startswith($d + "/") then . else $d + "/" + . end)
-    + ":" + (.range.start.line | tostring) + " " + .rule.name' <<<"$out" >>"$actual"
+    + ":" + (.range.start.line | tostring) + " " + .rule.name' <<<"$out" | tr -d '\r' >>"$actual"
 done
 LC_ALL=C sort -o "$actual" "$actual"
 if ! diff -u <(LC_ALL=C sort expected.txt) "$actual"; then

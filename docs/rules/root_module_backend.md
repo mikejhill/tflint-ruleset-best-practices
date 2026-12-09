@@ -6,7 +6,7 @@ Applies to: root configurations (folders matched by `root_modules`).
 
 ## Why
 
-Local state lives in one working copy: other people and pipelines cannot see or lock it, it is not backed up or encrypted, and it is lost with the checkout. Its lock only protects runs on the same machine.
+Local state is a file on one machine. Other people and pipelines cannot read it or take its lock, so they plan against stale state or overwrite each other, and it is only as durable as that machine.
 
 The rule checks that a remote backend is declared. Whether that backend locks (for example `use_lockfile` on S3) is up to its settings; turn locking on.
 

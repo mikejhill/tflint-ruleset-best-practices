@@ -40,6 +40,9 @@ func (r *DependsOnRedundantRule) Check(runner tflint.Runner) error {
 	if err != nil {
 		return err
 	}
+	if g.JSONOverride {
+		return nil
+	}
 	for _, n := range g.sortedNodes() {
 		if n.DependsOn == nil || len(n.DependsOn.Entries) == 0 || n.Overridden {
 			continue
@@ -47,19 +50,23 @@ func (r *DependsOnRedundantRule) Check(runner tflint.Runner) error {
 		// A data source's depends_on also controls when it is read: any pending change in a
 		// target defers the read to apply time. Only a direct reference to the same managed
 		// resource keeps that timing, so paths through locals or other objects do not count.
-		viaPaths := transitive && n.Kind != kindData
+		// OpenTofu opens ephemeral resources by the same rule.
+		timed := n.Kind == kindData || n.Kind == kindEphemeral
+		viaPaths := transitive && !timed
 		implicit := n.implicitRefs()
 		entries := n.DependsOn.Entries
 		reasons := make([]string, len(entries))
 		seen := map[string]bool{}
 		for i, e := range entries {
-			if e.Addr == "" {
+			if e.Key == "" {
 				continue
 			}
 			switch {
-			case seen[e.Addr]:
-				reasons[i] = fmt.Sprintf("%q is listed more than once in depends_on", e.Addr)
-			case len(implicit[e.Addr]) > 0 && (n.Kind != kindData || isManaged(e.Addr)):
+			case seen[e.Key]:
+				reasons[i] = fmt.Sprintf("%q is listed more than once in depends_on", e.Key)
+			case e.Addr == "":
+				// One instance: only a duplicate can make it redundant.
+			case len(implicit[e.Addr]) > 0 && (!timed || isManaged(e.Addr)):
 				ref := implicit[e.Addr][0]
 				reasons[i] = fmt.Sprintf("%s already references %s (%s:%d), which implies this dependency",
 					n.Addr, e.Addr, ref.Filename, ref.Start.Line)
@@ -69,7 +76,7 @@ func (r *DependsOnRedundantRule) Check(runner tflint.Runner) error {
 						e.Addr, n.Addr, formatPath(path))
 				}
 			}
-			seen[e.Addr] = true
+			seen[e.Key] = true
 		}
 
 		// Comments inside or above the argument may suppress an entry or explain one that

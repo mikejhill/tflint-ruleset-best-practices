@@ -28,7 +28,13 @@ type node struct {
 	// Block is the declaring block. Nil for locals.
 	Block *hclsyntax.Block
 	// Refs maps each implicitly referenced address to the source ranges of the references.
+	// A reference to one instance (x.r[0].id) is keyed "x.r[key]": it orders this object
+	// behind that instance only, so it never stands in for depends_on = [x.r], but the
+	// instance still waits for everything x.r's configuration references.
 	Refs map[string][]hcl.Range
+	// MetaRefs holds a module call's count and for_each references, which order the
+	// whole call.
+	MetaRefs map[string][]hcl.Range
 	// DependsOn is the parsed depends_on argument, if present.
 	DependsOn *dependsOn
 	// Overridden marks an object that an override file (override.tf, *_override.tf) also
@@ -45,8 +51,11 @@ type dependsOn struct {
 
 // dependsOnEntry is one element of a depends_on list.
 type dependsOnEntry struct {
-	// Addr is the target address, or "" if the element is not a static reference.
-	Addr  string
+	// Addr is the target address, or "" if the element is not a static reference to a
+	// whole object.
+	Addr string
+	// Key identifies the element for duplicate detection; "" if it is not a reference.
+	Key   string
 	Range hcl.Range
 }
 
@@ -57,6 +66,9 @@ type dependsOnEntry struct {
 // a finding (false negative), never invent one (false positive).
 type graph struct {
 	Nodes map[string]*node
+	// JSONOverride is true when a JSON override file exists. JSON is not read, so the
+	// merged result is unknown and the depends_on rules stay quiet.
+	JSONOverride bool
 }
 
 // sortedNodes returns nodes in a stable order so that issues are emitted deterministically.
@@ -119,10 +131,13 @@ func (n *node) edges(skipAddr string) []string {
 // so they never stand in for depends_on on the call.
 func (n *node) implicitRefs() map[string][]hcl.Range {
 	if n.Kind == kindModule {
-		return nil
+		return n.MetaRefs
 	}
 	return n.Refs
 }
+
+// instanceSuffix marks a reference to a single instance of an object.
+const instanceSuffix = "[key]"
 
 // pathTo returns the shortest dependency path from `from` to `target`,
 // ignoring from's own explicit depends_on entries for `target`. The returned path starts
@@ -149,7 +164,7 @@ func (g *graph) pathTo(from *node, target string) []string {
 			}
 			return path
 		}
-		n, ok := g.Nodes[cur]
+		n, ok := g.Nodes[strings.TrimSuffix(cur, instanceSuffix)]
 		if !ok {
 			continue // leaf: variable, module output, or object outside this module
 		}
@@ -184,6 +199,9 @@ func buildGraph(runner tflint.Runner) (*graph, error) {
 	for _, name := range names {
 		body, ok := files[name].Body.(*hclsyntax.Body)
 		if !ok {
+			if isOverrideFile(name) {
+				g.JSONOverride = true
+			}
 			continue
 		}
 		override := isOverrideFile(name)
@@ -245,12 +263,15 @@ var (
 )
 
 func newBlockNode(addr, kind string, block *hclsyntax.Block) *node {
-	n := &node{Addr: addr, Kind: kind, Block: block, Refs: map[string][]hcl.Range{}}
+	n := &node{Addr: addr, Kind: kind, Block: block, Refs: map[string][]hcl.Range{}, MetaRefs: map[string][]hcl.Range{}}
 	for name, attr := range block.Body.Attributes {
 		if ignoredTopAttrs[name] || (kind == kindModule && ignoredModuleAttrs[name]) {
 			continue
 		}
 		addExprRefs(attr.Expr, n.Refs, nil)
+		if kind == kindModule && (name == "count" || name == "for_each") {
+			addExprRefs(attr.Expr, n.MetaRefs, nil)
+		}
 	}
 	for _, child := range block.Body.Blocks {
 		if ignoredTopBlocks[child.Type] {
@@ -305,6 +326,9 @@ func addExprRefs(expr hclsyntax.Expression, refs map[string][]hcl.Range, shadow 
 			continue
 		}
 		if addr := referenceAddr(tr); addr != "" {
+			if instanceRef(tr) {
+				addr += instanceSuffix
+			}
 			refs[addr] = append(refs[addr], tr.SourceRange())
 		}
 	}
@@ -318,12 +342,50 @@ func parseDependsOn(attr *hclsyntax.Attribute) *dependsOn {
 	}
 	for _, elem := range tuple.Exprs {
 		entry := dependsOnEntry{Range: elem.Range()}
-		if st, ok := elem.(*hclsyntax.ScopeTraversalExpr); ok && !hasIndex(st.Traversal) {
-			entry.Addr = dependsOnAddr(st.Traversal)
+		if st, ok := elem.(*hclsyntax.ScopeTraversalExpr); ok {
+			if hasIndex(st.Traversal) {
+				entry.Key = traversalKey(st.Traversal)
+			} else {
+				entry.Addr = dependsOnAddr(st.Traversal)
+				entry.Key = entry.Addr
+			}
 		}
 		d.Entries = append(d.Entries, entry)
 	}
 	return d
+}
+
+// instanceRef reports whether a reference selects one instance of a resource, data source,
+// or ephemeral resource (x.r[0].id) rather than the whole object.
+func instanceRef(tr hcl.Traversal) bool {
+	pos := 2 // TYPE.NAME[key]
+	switch tr.RootName() {
+	case "data", "ephemeral", "resource":
+		pos = 3 // data.TYPE.NAME[key]
+	case "local", "module", "var", "count", "each", "self", "path", "terraform":
+		return false
+	}
+	if len(tr) <= pos {
+		return false
+	}
+	_, ok := tr[pos].(hcl.TraverseIndex)
+	return ok
+}
+
+// traversalKey renders a traversal, keys included, for duplicate detection.
+func traversalKey(tr hcl.Traversal) string {
+	var sb strings.Builder
+	for _, step := range tr {
+		switch s := step.(type) {
+		case hcl.TraverseRoot:
+			sb.WriteString(s.Name)
+		case hcl.TraverseAttr:
+			sb.WriteString("." + s.Name)
+		case hcl.TraverseIndex:
+			sb.WriteString("[" + s.Key.GoString() + "]")
+		}
+	}
+	return sb.String()
 }
 
 // hasIndex reports whether a traversal selects an instance ([0], ["key"]).

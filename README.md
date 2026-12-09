@@ -6,7 +6,7 @@ It covers three layers:
 
 - **Every module:** `depends_on` hygiene, naming, `count` vs `for_each`, hardcoded ARNs and AMI IDs, remote state, and secret defaults.
 - **Shared modules (libraries):** a master `create` switch that turns the whole module off, a `create_*` switch for each optional resource, no provider or backend configuration, minimum-only version constraints, and generated docs.
-- **Root configurations (where plan and apply run):** remote state with locking.
+- **Root configurations (where plan and apply run):** state in a remote backend.
 
 Rules run before `plan`, need no credentials or provider downloads, and fit editors, pre-commit, and CI.
 
@@ -38,7 +38,7 @@ Every rule is enabled with severity `error`. See [docs/rules](docs/rules/README.
 
 ## Install
 
-Requires TFLint v0.50 or later; v0.55 or later verifies release attestations. Add the plugin to `.tflint.hcl` and run `tflint --init`:
+Requires TFLint v0.50 or later. The `signature` attribute below needs v0.62 or later; drop it on older versions. Add the plugin to `.tflint.hcl` and run `tflint --init`:
 
 ```hcl
 plugin "best-practices" {
@@ -46,8 +46,7 @@ plugin "best-practices" {
   version = "0.1.0"
   source  = "github.com/mikejhill/tflint-ruleset-best-practices"
 
-  # Refuse a release without a valid GitHub artifact attestation (TFLint
-  # versions with the signature attribute; older ones verify when they can).
+  # Refuse a release without a valid GitHub artifact attestation (TFLint v0.62+).
   signature = "attestation"
 
   # Folders, relative to where TFLint starts, that hold shared modules and root
@@ -117,7 +116,7 @@ Suppress one finding where the exception is deliberate, and say why:
 - Only native syntax (`*.tf`) is read. JSON configuration (`*.tf.json`) is skipped.
 - TFLint does not read OpenTofu `*.tofu` files.
 - Override files (`*_override.tf`) are read as ordinary files, not merged.
-- Each module is analyzed alone. References stop at module boundaries; run `tflint --recursive` to check child modules.
+- Each module is analyzed alone, from its own folder. References stop at module boundaries. Check child modules with `tflint --recursive --config "$(pwd)/.tflint.hcl"`, which runs every module folder with the scope globs resolved from where TFLint starts.
 
 ## Design
 

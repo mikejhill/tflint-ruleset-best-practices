@@ -1,5 +1,6 @@
 # Shared module with one finding per shared-module rule. It has no README
-# (shared_module_readme) and no variable "create" (shared_module_create_variable).
+# (shared_module_readme), and its variable "create" is nullable
+# (shared_module_create_variable).
 
 terraform {
   required_version = ">= 1.9"
@@ -16,6 +17,11 @@ terraform {
 
 provider "aws" { # shared_module_provider
   region = "us-east-1"
+}
+
+variable "create" { # shared_module_create_variable
+  type    = bool
+  default = true
 }
 
 variable "create_policy" { # shared_module_create_flag: turns nothing off
@@ -36,6 +42,6 @@ resource "aws_sqs_queue" "dead_letter" { # shared_module_secondary_toggle
 }
 
 resource "aws_sqs_queue_policy" "this" { # shared_module_create_gate
-  queue_url = aws_sqs_queue.this[0].id
+  queue_url = one(aws_sqs_queue.this[*].id)
   policy    = "{}"
 }

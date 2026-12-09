@@ -69,3 +69,27 @@ module "queue" {
   # Hidden dependency: logs must be writable first.
   depends_on = [aws_iam_role_policy_attachment.logs] # depends_on_module
 }
+
+# Blocks that describe state changes are not scanned: no hardcoded_arn here.
+import {
+  to = aws_iam_role.lambda_role
+  id = "arn:aws:iam::123456789012:role/example"
+}
+
+moved {
+  from = aws_iam_role.lambda
+  to   = aws_iam_role.lambda_role
+}
+
+removed {
+  from = aws_iam_role.legacy
+
+  lifecycle {
+    destroy = false
+  }
+}
+
+# Ephemeral resources are checked like data sources.
+ephemeral "random_password" "db" {
+  length = 32
+}

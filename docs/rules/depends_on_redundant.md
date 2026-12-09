@@ -14,22 +14,25 @@ Flags `depends_on` entries whose ordering Terraform already enforces through ref
 ```hcl
 resource "aws_iam_role" "lambda" { ... }
 
+# Direct: the role is already referenced.
 resource "aws_lambda_function" "fn" {
   role       = aws_iam_role.lambda.arn
-  depends_on = [aws_iam_role.lambda]   # direct: already referenced
+  depends_on = [aws_iam_role.lambda]
 }
 
 resource "aws_subnet" "a" {
   vpc_id = aws_vpc.main.id
 }
 
+# Transitive: eni -> subnet -> vpc.
 resource "aws_network_interface" "eni" {
   subnet_id  = aws_subnet.a.id
-  depends_on = [aws_vpc.main]          # transitive: eni -> subnet -> vpc
+  depends_on = [aws_vpc.main]
 }
 
+# Duplicate.
 resource "null_resource" "x" {
-  depends_on = [null_resource.a, null_resource.a]   # duplicate
+  depends_on = [null_resource.a, null_resource.a]
 }
 ```
 
@@ -51,8 +54,8 @@ Error: Redundant depends_on entry: "null_resource.a" is listed more than once in
 
 A static dependency graph is built per module. See [How it works](../design.md#dependency-model). An entry `T` in block `B`'s `depends_on` is redundant when:
 
-1. **Direct**: `B` references `T` anywhere in its arguments, nested blocks or `dynamic` blocks (any instance, e.g. `T[0].id`).
-2. **Duplicate**: `T` appears earlier in the same list.
+1. **Direct**: `B` references the whole of `T` (`T.id`, `T[*].id`) anywhere in its arguments, nested blocks or `dynamic` blocks. A reference to one instance (`T[0].id`) waits for that instance only, so it does not make `depends_on = [T]` redundant.
+2. **Duplicate**: the same entry (instance keys included) appears earlier in the same list.
 3. **Transitive** (configurable): `T` is reachable from `B` through other references, locals, or other `depends_on` entries. `B`'s own `depends_on` entries for `T` are excluded from the search.
 
 Removing every flagged entry at once is safe. In an acyclic graph, an edge implied by another path can be dropped without changing reachability, even when several such edges are dropped together.
@@ -60,6 +63,9 @@ Removing every flagged entry at once is safe. In an acyclic graph, an edge impli
 ### Not counted as references (conservative)
 
 - References to **module outputs** (`module.m.out`) do not imply `depends_on = [module.m]`, which waits for *every* object in the module.
+- A **module call's inputs** order only the child objects that read them, so they never make the call's own `depends_on` redundant. Its `count` and `for_each` do, because they gate the whole call.
+- On **data sources and ephemeral resources**, `depends_on` also decides when they are read or opened. Only duplicates and direct references to the same managed resource count; paths through locals or other objects do not.
+- Objects also declared in an **override file** are skipped, and the rule is silent when a JSON override file exists, because the merged configuration is not modeled.
 - `lifecycle` (`replace_triggered_by`, `precondition`, `postcondition`), `provisioner`, `connection`.
 - `provider` / `providers` meta-arguments and provider configuration.
 - `var.*` (inputs have no in-module dependencies).
@@ -82,6 +88,8 @@ rule "depends_on_redundant" {
 ## Autofix
 
 `tflint --fix` removes each flagged entry together with its separating comma. If every entry is redundant, it removes the whole `depends_on` argument. Run `terraform fmt` afterwards to normalize whitespace.
+
+No fix is offered when a comment sits inside the argument or on the line above it, because the removal could delete a `tflint-ignore` annotation or the explanation of an entry that stays. Edit those by hand.
 
 ## How to fix manually
 

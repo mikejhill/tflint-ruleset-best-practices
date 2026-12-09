@@ -112,10 +112,9 @@ func (r *CountFromLengthRule) Check(runner tflint.Runner) error {
 		if a == nil || !gatedKinds[b.Type] {
 			continue
 		}
-		// Only count = length(...) itself; length() inside a condition (length(x) > 0 ? 1 : 0)
-		// is a toggle.
-		call, ok := unparen(a.Expr).(*hclsyntax.FunctionCallExpr)
-		if !ok || call.Name != "length" {
+		// Only a count whose value is length(...); length() inside a condition
+		// (length(x) > 0 ? 1 : 0) is a toggle.
+		if !countIsLength(a.Expr) {
 			continue
 		}
 		if err := runner.EmitIssue(r, "count uses length(); use for_each over a map or set so instances keep "+
@@ -124,6 +123,18 @@ func (r *CountFromLengthRule) Check(runner tflint.Runner) error {
 		}
 	}
 	return nil
+}
+
+// countIsLength reports whether a count's value is a length() call, directly or as a
+// branch of a conditional.
+func countIsLength(expr hclsyntax.Expression) bool {
+	switch e := unparen(expr).(type) {
+	case *hclsyntax.FunctionCallExpr:
+		return e.Name == "length"
+	case *hclsyntax.ConditionalExpr:
+		return countIsLength(e.TrueResult) || countIsLength(e.FalseResult)
+	}
+	return false
 }
 
 // ---------------------------------------------------------------- hardcoded values

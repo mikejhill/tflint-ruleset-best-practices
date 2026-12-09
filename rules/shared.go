@@ -148,7 +148,8 @@ func (r *SharedModuleCreateFlagRule) Check(runner tflint.Runner) error {
 		}
 		used := false
 		for _, g := range gates {
-			if m.OffWhen(g, name, nil) {
+			// The gate must read the flag; an always-empty gate (count = 0) is off for any flag.
+			if m.Closure(g)["variable."+name] && m.OffWhen(g, name, nil) {
 				used = true
 				break
 			}
@@ -186,17 +187,18 @@ func (r *SharedModuleSecondaryToggleRule) Check(runner tflint.Runner) error {
 		if b.Type != "resource" || len(b.Labels) != 2 {
 			continue
 		}
-		// Switches are variables named create or create_*; other inputs in a gate (values
-		// in a for_each map, sizes) do not make a resource optional.
+		// A variable is a switch for this resource when setting it to false removes the
+		// resource; values that only fill a for_each map or a size are not switches.
 		vars := map[string]bool{}
 		for _, g := range gateExprs(b) {
 			for ref := range m.Closure(g) {
-				if ref == "variable.create" || strings.HasPrefix(ref, "variable.create_") {
-					vars[ref] = true
+				name, ok := strings.CutPrefix(ref, "variable.")
+				if ok && m.OffWhen(g, name, nil) {
+					vars[name] = true
 				}
 			}
 		}
-		if len(vars) != 1 || !vars["variable.create"] {
+		if len(vars) != 1 || !vars["create"] {
 			continue
 		}
 		first, ok := seen[b.Labels[0]]
