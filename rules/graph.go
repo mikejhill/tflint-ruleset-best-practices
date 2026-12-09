@@ -1,6 +1,7 @@
 package rules
 
 import (
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -27,9 +28,16 @@ type node struct {
 	// Block is the declaring block. Nil for locals.
 	Block *hclsyntax.Block
 	// Refs maps each implicitly referenced address to the source ranges of the references.
+	// A reference to one instance (x.r[0].id) is keyed "x.r[key]": it orders this object
+	// behind that instance only, so it never stands in for depends_on = [x.r], but the
+	// instance still waits for everything x.r's configuration references.
 	Refs map[string][]hcl.Range
 	// DependsOn is the parsed depends_on argument, if present.
 	DependsOn *dependsOn
+	// Overridden marks an object that an override file (override.tf, *_override.tf) also
+	// declares. Terraform merges the two, which this graph does not model, so rules skip it
+	// and its edges are not followed.
+	Overridden bool
 }
 
 // dependsOn is a parsed depends_on argument.
@@ -40,8 +48,11 @@ type dependsOn struct {
 
 // dependsOnEntry is one element of a depends_on list.
 type dependsOnEntry struct {
-	// Addr is the target address, or "" if the element is not a static reference.
-	Addr  string
+	// Addr is the target address, or "" if the element is not a static reference to a
+	// whole object.
+	Addr string
+	// Key identifies the element for duplicate detection; "" if it is not a reference.
+	Key   string
 	Range hcl.Range
 }
 
@@ -52,6 +63,10 @@ type dependsOnEntry struct {
 // a finding (false negative), never invent one (false positive).
 type graph struct {
 	Nodes map[string]*node
+	// JSONOverride is true when the folder may hold configuration this graph cannot see: a
+	// JSON override, or any OpenTofu .tofu file (TFLint never passes those on). The effective
+	// configuration is unknown, so depends_on_redundant stays quiet.
+	JSONOverride bool
 }
 
 // sortedNodes returns nodes in a stable order so that issues are emitted deterministically.
@@ -85,9 +100,12 @@ func nodeRange(n *node) hcl.Range {
 // depends_on targets. Explicit depends_on entries targeting skipAddr are
 // omitted (all of them, so a duplicated entry cannot justify itself).
 func (n *node) edges(skipAddr string) []string {
+	if n.Overridden {
+		return nil
+	}
 	seen := map[string]bool{}
 	var out []string
-	for addr := range n.Refs {
+	for addr := range n.implicitRefs() {
 		if !seen[addr] {
 			seen[addr] = true
 			out = append(out, addr)
@@ -105,6 +123,20 @@ func (n *node) edges(skipAddr string) []string {
 	sort.Strings(out)
 	return out
 }
+
+// implicitRefs returns the references that order the whole object behind their targets.
+// A module call's references never stand in for depends_on on the call: inputs order only
+// the child objects that read them, and even count and for_each, which order the whole
+// call, leave the child's data sources free to read at plan time, which depends_on prevents.
+func (n *node) implicitRefs() map[string][]hcl.Range {
+	if n.Kind == kindModule {
+		return nil
+	}
+	return n.Refs
+}
+
+// instanceSuffix marks a reference to a single instance of an object.
+const instanceSuffix = "[key]"
 
 // pathTo returns the shortest dependency path from `from` to `target`,
 // ignoring from's own explicit depends_on entries for `target`. The returned path starts
@@ -131,7 +163,7 @@ func (g *graph) pathTo(from *node, target string) []string {
 			}
 			return path
 		}
-		n, ok := g.Nodes[cur]
+		n, ok := g.Nodes[strings.TrimSuffix(cur, instanceSuffix)]
 		if !ok {
 			continue // leaf: variable, module output, or object outside this module
 		}
@@ -162,10 +194,24 @@ func buildGraph(runner tflint.Runner) (*graph, error) {
 	}
 	sort.Strings(names)
 
+	overridden := map[string]bool{}
 	for _, name := range names {
 		body, ok := files[name].Body.(*hclsyntax.Body)
 		if !ok {
+			if isOverrideFile(name) {
+				g.JSONOverride = true
+			}
 			continue
+		}
+		override := isOverrideFile(name)
+		add := func(n *node) {
+			if override {
+				overridden[n.Addr] = true
+			}
+			if _, exists := g.Nodes[n.Addr]; exists && override {
+				return // keep the primary declaration; it is marked overridden below
+			}
+			g.Nodes[n.Addr] = n
 		}
 		for _, block := range body.Blocks {
 			switch block.Type {
@@ -173,28 +219,33 @@ func buildGraph(runner tflint.Runner) (*graph, error) {
 				if len(block.Labels) != 2 {
 					continue
 				}
-				addr := block.Labels[0] + "." + block.Labels[1]
+				addr := managedAddr(block.Labels[0], block.Labels[1])
 				kind := kindResource
 				if block.Type != "resource" {
-					addr = block.Type + "." + addr
+					addr = block.Type + "." + block.Labels[0] + "." + block.Labels[1]
 					kind = block.Type
 				}
-				g.Nodes[addr] = newBlockNode(addr, kind, block)
+				add(newBlockNode(addr, kind, block))
 			case "module":
 				if len(block.Labels) != 1 {
 					continue
 				}
-				addr := "module." + block.Labels[0]
-				g.Nodes[addr] = newBlockNode(addr, kindModule, block)
+				add(newBlockNode("module."+block.Labels[0], kindModule, block))
 			case "locals":
 				for attrName, attr := range block.Body.Attributes {
 					n := &node{Addr: "local." + attrName, Kind: kindLocal, Refs: map[string][]hcl.Range{}}
 					addExprRefs(attr.Expr, n.Refs, nil)
-					g.Nodes[n.Addr] = n
+					add(n)
 				}
 			}
 		}
 	}
+	for addr := range overridden {
+		if n, ok := g.Nodes[addr]; ok {
+			n.Overridden = true
+		}
+	}
+	g.JSONOverride = g.JSONOverride || unseenConfig(runner)
 	return g, nil
 }
 
@@ -205,14 +256,16 @@ func buildGraph(runner tflint.Runner) (*graph, error) {
 // dependency semantics vary by Terraform version, and omitting them can only
 // produce false negatives.
 var (
-	ignoredTopAttrs  = map[string]bool{"depends_on": true, "provider": true, "providers": true, "source": true, "version": true}
-	ignoredTopBlocks = map[string]bool{"lifecycle": true, "provisioner": true, "connection": true}
+	ignoredTopAttrs = map[string]bool{"depends_on": true, "provider": true, "providers": true}
+	// source and version of a module call name the module, not objects.
+	ignoredModuleAttrs = map[string]bool{"source": true, "version": true}
+	ignoredTopBlocks   = map[string]bool{"lifecycle": true, "provisioner": true, "connection": true}
 )
 
 func newBlockNode(addr, kind string, block *hclsyntax.Block) *node {
 	n := &node{Addr: addr, Kind: kind, Block: block, Refs: map[string][]hcl.Range{}}
 	for name, attr := range block.Body.Attributes {
-		if ignoredTopAttrs[name] {
+		if ignoredTopAttrs[name] || (kind == kindModule && ignoredModuleAttrs[name]) {
 			continue
 		}
 		addExprRefs(attr.Expr, n.Refs, nil)
@@ -270,6 +323,9 @@ func addExprRefs(expr hclsyntax.Expression, refs map[string][]hcl.Range, shadow 
 			continue
 		}
 		if addr := referenceAddr(tr); addr != "" {
+			if instanceRef(tr) {
+				addr += instanceSuffix
+			}
 			refs[addr] = append(refs[addr], tr.SourceRange())
 		}
 	}
@@ -284,11 +340,135 @@ func parseDependsOn(attr *hclsyntax.Attribute) *dependsOn {
 	for _, elem := range tuple.Exprs {
 		entry := dependsOnEntry{Range: elem.Range()}
 		if st, ok := elem.(*hclsyntax.ScopeTraversalExpr); ok {
-			entry.Addr = dependsOnAddr(st.Traversal)
+			if hasIndex(st.Traversal) {
+				entry.Key = traversalKey(st.Traversal)
+			} else {
+				entry.Addr = dependsOnAddr(st.Traversal)
+				entry.Key = entry.Addr
+			}
 		}
 		d.Entries = append(d.Entries, entry)
 	}
 	return d
+}
+
+// instanceRef reports whether a reference selects one instance of a resource, data source,
+// or ephemeral resource (x.r[0].id) rather than the whole object.
+func instanceRef(tr hcl.Traversal) bool {
+	pos := 2 // TYPE.NAME[key]
+	switch tr.RootName() {
+	case "data", "ephemeral", "resource":
+		pos = 3 // data.TYPE.NAME[key]
+	case "local", "module", "var", "count", "each", "self", "path", "terraform":
+		return false
+	}
+	if len(tr) <= pos {
+		return false
+	}
+	_, ok := tr[pos].(hcl.TraverseIndex)
+	return ok
+}
+
+// traversalKey renders a traversal, keys included, for duplicate detection.
+func traversalKey(tr hcl.Traversal) string {
+	var sb strings.Builder
+	switch tr.RootName() {
+	case "resource", "data", "ephemeral", "module", "local", "var":
+	default:
+		// TYPE.NAME is the short form of resource.TYPE.NAME; spell managed resources in
+		// full so resource.module.x[0] and module.x[0] stay distinct.
+		sb.WriteString("resource.")
+	}
+	for _, step := range tr {
+		switch s := step.(type) {
+		case hcl.TraverseRoot:
+			sb.WriteString(s.Name)
+		case hcl.TraverseAttr:
+			sb.WriteString("." + s.Name)
+		case hcl.TraverseIndex:
+			sb.WriteString("[" + s.Key.GoString() + "]")
+		}
+	}
+	return sb.String()
+}
+
+// reservedRoots are reference roots that are not resource types; a managed resource whose
+// type has one of these names can only be referenced as resource.TYPE.NAME.
+var reservedRoots = map[string]bool{
+	"module": true, "data": true, "ephemeral": true, "local": true, "var": true, "count": true,
+	"each": true, "self": true, "path": true, "terraform": true, "resource": true,
+}
+
+// managedAddr returns the graph address of a managed resource, keeping the resource. prefix
+// when the type name would otherwise read as another kind of address (resource.module.x vs
+// module.x).
+func managedAddr(typ, name string) string {
+	if reservedRoots[typ] {
+		return "resource." + typ + "." + name
+	}
+	return typ + "." + name
+}
+
+// hasIndex reports whether a traversal selects an instance ([0], ["key"]).
+func hasIndex(tr hcl.Traversal) bool {
+	for _, step := range tr {
+		if _, ok := step.(hcl.TraverseIndex); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// unseenConfig reports whether the module folder may hold configuration TFLint does not pass
+// to plugins: any OpenTofu .tofu or .tofu.json file (OpenTofu loads it instead of a .tf file
+// with the same stem) or a JSON override file. It fails closed: an unreadable folder counts.
+func unseenConfig(runner tflint.Runner) bool {
+	return folderHas(runner, func(name string) bool {
+		return strings.HasSuffix(name, ".tofu") || strings.HasSuffix(name, ".tofu.json") ||
+			(strings.HasSuffix(name, ".tf.json") && isOverrideFile(name))
+	})
+}
+
+// hasTofuFiles reports whether the module folder holds OpenTofu files, which TFLint does not
+// pass to plugins, or cannot be listed.
+func hasTofuFiles(runner tflint.Runner) bool {
+	return folderHas(runner, func(name string) bool {
+		return strings.HasSuffix(name, ".tofu") || strings.HasSuffix(name, ".tofu.json")
+	})
+}
+
+// folderHas reports whether the module folder holds a visible file matching match. It fails
+// closed: an unreadable folder counts.
+func folderHas(runner tflint.Runner, match func(string) bool) bool {
+	dir, err := moduleFolder(runner)
+	if err != nil {
+		return true
+	}
+	entries, err := readDir(dir)
+	if err != nil {
+		return true
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || strings.HasPrefix(name, ".") {
+			continue // Terraform and OpenTofu ignore folders and hidden files
+		}
+		if match(name) {
+			return true
+		}
+	}
+	return false
+}
+
+// isOverrideFile reports whether Terraform treats a file as an override file.
+func isOverrideFile(name string) bool {
+	base := filepath.Base(name)
+	for _, ext := range []string{".tf", ".tf.json", ".tofu", ".tofu.json"} {
+		if stem, ok := strings.CutSuffix(base, ext); ok {
+			return stem == "override" || strings.HasSuffix(stem, "_override")
+		}
+	}
+	return false
 }
 
 // attrNames returns the leading attribute-name steps of a relative traversal.
@@ -336,6 +516,11 @@ func referenceAddr(tr hcl.Traversal) string {
 		if len(names) >= 2 {
 			return root + "." + names[0] + "." + names[1]
 		}
+	case "resource":
+		// resource.TYPE.NAME is the explicit form of TYPE.NAME.
+		if len(names) >= 2 {
+			return managedAddr(names[0], names[1])
+		}
 	default:
 		if len(names) >= 1 {
 			return root + "." + names[0]
@@ -359,6 +544,10 @@ func dependsOnAddr(tr hcl.Traversal) string {
 	case "data", "ephemeral":
 		if len(names) >= 2 {
 			return root + "." + names[0] + "." + names[1]
+		}
+	case "resource":
+		if len(names) >= 2 {
+			return managedAddr(names[0], names[1])
 		}
 	case "count", "each", "self", "path", "terraform", "var", "local":
 		return ""

@@ -6,6 +6,7 @@ import (
 	hcl "github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/terraform-linters/tflint-plugin-sdk/tflint"
+	"github.com/zclconf/go-cty/cty"
 )
 
 // Block is one top-level block of the module, in native syntax.
@@ -25,6 +26,11 @@ func (b *Block) Attr(name string) *hclsyntax.Attribute {
 // Module is the parsed content of the module under inspection.
 type Module struct {
 	Blocks []*Block
+	// JSON records what the module's JSON files declare ("backend", or "*" when a file
+	// could not be read), and JSONVariables their variable names. Rules that report something
+	// missing stay quiet when it may be declared there.
+	JSON          map[string]bool
+	JSONVariables map[string]bool
 	// nodes maps a dependency address (aws_s3_bucket.this, data.x.y, module.m, local.l,
 	// variable.v, output.o) to the block or local attribute that declares it.
 	nodes map[string]bool
@@ -52,15 +58,18 @@ func LoadModule(runner tflint.Runner) (*Module, error) {
 	sort.Strings(names)
 
 	m := &Module{
-		nodes:    map[string]bool{},
-		edges:    map[string]map[string]bool{},
-		locals:   map[string]hclsyntax.Expression{},
-		comments: map[string]map[int]bool{},
+		JSON:          map[string]bool{},
+		JSONVariables: map[string]bool{},
+		nodes:         map[string]bool{},
+		edges:         map[string]map[string]bool{},
+		locals:        map[string]hclsyntax.Expression{},
+		comments:      map[string]map[int]bool{},
 	}
 	for _, name := range names {
 		file := files[name]
 		body, ok := file.Body.(*hclsyntax.Body)
 		if !ok {
+			m.readJSON(file.Body)
 			continue
 		}
 		m.comments[name] = commentLines(file.Bytes, name)
@@ -88,6 +97,49 @@ func commentLines(src []byte, filename string) map[int]bool {
 		}
 	}
 	return lines
+}
+
+// readJSON records which variables, and whether a backend or cloud block, a JSON file
+// declares, read through the HCL JSON body so repeated keys merge as Terraform merges them.
+// A file it cannot read counts as declaring everything.
+func (m *Module) readJSON(body hcl.Body) {
+	content, _, diags := body.PartialContent(&hcl.BodySchema{Blocks: []hcl.BlockHeaderSchema{
+		{Type: "variable", LabelNames: []string{"name"}},
+		{Type: "terraform"},
+	}})
+	if diags.HasErrors() {
+		m.JSON["*"] = true
+		return
+	}
+	for _, b := range content.Blocks {
+		if b.Type == "variable" {
+			m.JSONVariables[b.Labels[0]] = true
+			continue
+		}
+		inner, _, diags := b.Body.PartialContent(&hcl.BodySchema{Blocks: []hcl.BlockHeaderSchema{
+			{Type: "backend", LabelNames: []string{"type"}},
+			{Type: "cloud"},
+		}})
+		if diags.HasErrors() || len(inner.Blocks) > 0 {
+			m.JSON["backend"] = true
+		}
+	}
+}
+
+// WithChecks returns the top-level blocks followed by the data blocks nested in check blocks.
+func (m *Module) WithChecks() []*Block {
+	out := append([]*Block(nil), m.Blocks...)
+	for _, b := range m.Blocks {
+		if b.Type != "check" {
+			continue
+		}
+		for _, nb := range b.Body.Blocks {
+			if nb.Type == "data" {
+				out = append(out, &Block{Type: nb.Type, Labels: nb.Labels, Body: nb.Body, Def: nb.DefRange(), File: b.File})
+			}
+		}
+	}
+	return out
 }
 
 // Address returns the dependency address a block declares, or "".
@@ -238,6 +290,92 @@ func copySet(s map[string]bool) map[string]bool {
 	return out
 }
 
+// conditionRefs returns the references an expression decides on: everything in a condition
+// (cond true), and, in a value, the conditions of its conditionals, following locals.
+func (m *Module) conditionRefs(expr hclsyntax.Expression, cond bool, seen map[string]bool) map[string]bool {
+	out := map[string]bool{}
+	if cond {
+		for r := range m.Closure(expr) {
+			out[r] = true
+		}
+		return out
+	}
+	switch e := unparen(expr).(type) {
+	case *hclsyntax.ConditionalExpr:
+		// A condition is a switch only if a branch is empty; otherwise it picks a size.
+		if m.emptyValue(e.TrueResult, nil) || m.emptyValue(e.FalseResult, nil) {
+			for r := range m.conditionRefs(e.Condition, true, seen) {
+				out[r] = true
+			}
+		}
+		for _, x := range []hclsyntax.Expression{e.TrueResult, e.FalseResult} {
+			for r := range m.conditionRefs(x, false, seen) {
+				out[r] = true
+			}
+		}
+	case *hclsyntax.ForExpr:
+		// An if filter that does not look at the element is on or off for all of them: a
+		// switch. One that reads the element (k == "base" || ...) may always keep some.
+		if e.CondExpr != nil && !readsAny(e.CondExpr, e.KeyVar, e.ValVar) {
+			for r := range m.conditionRefs(e.CondExpr, true, seen) {
+				out[r] = true
+			}
+		}
+	case *hclsyntax.ScopeTraversalExpr:
+		if e.Traversal.RootName() != "local" || len(e.Traversal) < 2 {
+			break
+		}
+		attr, ok := e.Traversal[1].(hcl.TraverseAttr)
+		key := "local." + attr.Name
+		if !ok || seen[key] {
+			break
+		}
+		if le, ok := m.locals[key]; ok {
+			next := copySet(seen)
+			next[key] = true
+			for r := range m.conditionRefs(le, false, next) {
+				out[r] = true
+			}
+		}
+	}
+	return out
+}
+
+// emptyValue is isEmpty that also follows locals.
+func (m *Module) emptyValue(expr hclsyntax.Expression, seen map[string]bool) bool {
+	if isEmpty(expr) {
+		return true
+	}
+	t, ok := unparen(expr).(*hclsyntax.ScopeTraversalExpr)
+	if !ok || t.Traversal.RootName() != "local" || len(t.Traversal) != 2 {
+		return false
+	}
+	attr, ok := t.Traversal[1].(hcl.TraverseAttr)
+	key := "local." + attr.Name
+	if !ok || seen[key] {
+		return false
+	}
+	le, ok := m.locals[key]
+	if !ok {
+		return false
+	}
+	next := copySet(seen)
+	next[key] = true
+	return m.emptyValue(le, next)
+}
+
+// readsAny reports whether expr references any of the given names (empty names ignored).
+func readsAny(expr hclsyntax.Expression, names ...string) bool {
+	for _, t := range expr.Variables() {
+		for _, n := range names {
+			if n != "" && t.RootName() == n {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // HasComment reports whether any line in [from, to] of file holds a comment.
 func (m *Module) HasComment(file string, from, to int) bool {
 	for l := from; l <= to; l++ {
@@ -275,6 +413,9 @@ func (m *Module) Closure(expr hcl.Expression) map[string]bool {
 // It understands parentheses, &&, ||, conditionals with an empty false branch, and locals;
 // anything else counts as not gated.
 func (m *Module) OffWhen(expr hcl.Expression, switchVar string, seen map[string]bool) bool {
+	if isEmpty(expr) {
+		return true
+	}
 	switch e := expr.(type) {
 	case *hclsyntax.ParenthesesExpr:
 		return m.OffWhen(e.Expression, switchVar, seen)
@@ -343,6 +484,21 @@ func isEmpty(expr hcl.Expression) bool {
 			return len(e.Args) == 1 && isEmpty(e.Args[0])
 		}
 	}
+	// Constant expressions such as 1 - 1.
+	if len(expr.Variables()) == 0 {
+		v, diags := expr.Value(nil)
+		if diags.HasErrors() || v.IsNull() || !v.IsKnown() {
+			return false
+		}
+		switch {
+		case v.Type() == cty.Number:
+			return v.AsBigFloat().Sign() == 0
+		case v.Type() == cty.Bool:
+			return v.False()
+		case v.CanIterateElements():
+			return v.LengthInt() == 0
+		}
+	}
 	return false
 }
 
@@ -364,14 +520,26 @@ func exprSource(b *Block, name string) string {
 	if a == nil {
 		return ""
 	}
-	if t, ok := a.Expr.(*hclsyntax.ScopeTraversalExpr); ok {
+	expr := unparen(a.Expr)
+	if t, ok := expr.(*hclsyntax.ScopeTraversalExpr); ok {
 		return t.Traversal.RootName()
 	}
-	if l, ok := a.Expr.(*hclsyntax.LiteralValueExpr); ok && l.Val.Type().FriendlyName() == "bool" && l.Val.IsKnown() && !l.Val.IsNull() {
+	if l, ok := expr.(*hclsyntax.LiteralValueExpr); ok && l.Val.Type().FriendlyName() == "bool" && l.Val.IsKnown() && !l.Val.IsNull() {
 		if l.Val.True() {
 			return "true"
 		}
 		return "false"
 	}
 	return "?"
+}
+
+// unparen strips any parentheses around an expression.
+func unparen(expr hclsyntax.Expression) hclsyntax.Expression {
+	for {
+		p, ok := expr.(*hclsyntax.ParenthesesExpr)
+		if !ok {
+			return expr
+		}
+		expr = p.Expression
+	}
 }

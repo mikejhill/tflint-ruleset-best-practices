@@ -288,8 +288,8 @@ resource "aws_eip" "e" {
   depends_on = [aws_instance.i]
 }
 `,
+			// aws_instance.i[0] orders e behind instance 0 only; depends_on waits for all.
 			want: []string{
-				`Redundant depends_on entry: aws_eip.e already references aws_instance.i (main.tf:11), which implies this dependency`,
 				`Redundant depends_on entry: aws_instance.i already references data.aws_ami.x (main.tf:6), which implies this dependency`,
 			},
 			fixed: `
@@ -301,7 +301,8 @@ resource "aws_instance" "i" {
 }
 
 resource "aws_eip" "e" {
-  instance = aws_instance.i[0].id
+  instance   = aws_instance.i[0].id
+  depends_on = [aws_instance.i]
 }
 `,
 		},
@@ -311,7 +312,7 @@ resource "aws_eip" "e" {
 resource "null_resource" "a" {}
 
 resource "null_resource" "b" {
-  triggers   = { for null_resource in ["x"] : null_resource => null_resource }
+  triggers   = { for null_resource in [{ a = 1 }] : "k" => null_resource.a }
   depends_on = [null_resource.a]
 }
 `,

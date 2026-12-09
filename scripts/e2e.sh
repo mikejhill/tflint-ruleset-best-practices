@@ -12,14 +12,16 @@ cd "$root/examples"
 actual=$(mktemp)
 trap 'rm -f "$actual"' EXIT
 for dir in live/prod modules/queue; do
-  out=$(TFLINT_PLUGIN_DIR="$plugin_dir" tflint --chdir="$dir" --config="$PWD/.tflint.hcl" --format=json --force)
-  if [ "$(jq '.errors | length' <<<"$out")" != "0" ]; then
-    jq . <<<"$out" >&2
+  status=0
+  out=$(TFLINT_PLUGIN_DIR="$plugin_dir" tflint --chdir="$dir" --config="$PWD/.tflint.hcl" --format=json --force) || status=$?
+  if [ "$status" != 0 ] || [ "$(jq '.errors | length' <<<"$out" 2>/dev/null || echo bad)" != "0" ]; then
+    printf '%s\n' "$out" >&2
+    echo "tflint failed in $dir (exit $status)" >&2
     exit 1
   fi
   jq -r --arg d "$dir" '.issues[] |
-    (.range.filename | sub("^\\./"; "") | if startswith($d + "/") then . else $d + "/" + . end)
-    + ":" + (.range.start.line | tostring) + " " + .rule.name' <<<"$out" >>"$actual"
+    (.range.filename | gsub("\\\\"; "/") | sub("^\\./"; "") | if startswith($d + "/") then . else $d + "/" + . end)
+    + ":" + (.range.start.line | tostring) + " " + .rule.name' <<<"$out" | tr -d '\r' >>"$actual"
 done
 LC_ALL=C sort -o "$actual" "$actual"
 if ! diff -u <(LC_ALL=C sort expected.txt) "$actual"; then

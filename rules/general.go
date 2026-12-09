@@ -109,7 +109,12 @@ func (r *CountFromLengthRule) Check(runner tflint.Runner) error {
 	}
 	for _, b := range m.Blocks {
 		a := b.Attr("count")
-		if a == nil || !gatedKinds[b.Type] || !callsFunction(a.Expr, "length") {
+		if a == nil || !gatedKinds[b.Type] {
+			continue
+		}
+		// Only a count whose value is length(...); length() inside a condition
+		// (length(x) > 0 ? 1 : 0) is a toggle.
+		if !countIsLength(a.Expr) {
 			continue
 		}
 		if err := runner.EmitIssue(r, "count uses length(); use for_each over a map or set so instances keep "+
@@ -120,15 +125,45 @@ func (r *CountFromLengthRule) Check(runner tflint.Runner) error {
 	return nil
 }
 
-func callsFunction(expr hclsyntax.Expression, name string) bool {
-	found := false
-	_ = hclsyntax.VisitAll(expr, func(n hclsyntax.Node) hcl.Diagnostics {
-		if f, ok := n.(*hclsyntax.FunctionCallExpr); ok && f.Name == name {
-			found = true
+// countIsLength reports whether a count's value is computed from length(): directly, in
+// arithmetic, as a function argument, or as a branch of a conditional. length() inside a
+// condition or comparison only decides whether instances exist.
+func countIsLength(expr hclsyntax.Expression) bool {
+	switch e := unparen(expr).(type) {
+	case *hclsyntax.FunctionCallExpr:
+		switch e.Name {
+		case "length":
+			return true
+		case "can":
+			return false
+		case "try", "coalesce":
+			// The first argument that succeeds (try) or is not null (coalesce) is the value;
+			// later arguments are fallbacks.
+			return len(e.Args) > 0 && countIsLength(e.Args[0])
+		case "min":
+			// min(1, length(x)) creates at most one instance: a toggle.
+			for _, a := range e.Args {
+				if v, d := a.Value(nil); !d.HasErrors() && v.Type() == cty.Number && v.IsKnown() && !v.IsNull() {
+					if f, _ := v.AsBigFloat().Float64(); f <= 1 {
+						return false
+					}
+				}
+			}
 		}
-		return nil
-	})
-	return found
+		for _, a := range e.Args {
+			if countIsLength(a) {
+				return true
+			}
+		}
+	case *hclsyntax.ConditionalExpr:
+		return countIsLength(e.TrueResult) || countIsLength(e.FalseResult)
+	case *hclsyntax.BinaryOpExpr:
+		switch e.Op {
+		case hclsyntax.OpAdd, hclsyntax.OpSubtract, hclsyntax.OpMultiply, hclsyntax.OpDivide, hclsyntax.OpModulo:
+			return countIsLength(e.LHS) || countIsLength(e.RHS)
+		}
+	}
+	return false
 }
 
 // ---------------------------------------------------------------- hardcoded values
@@ -278,7 +313,7 @@ func (r *RemoteStateDataSourceRule) Check(runner tflint.Runner) error {
 	if err != nil {
 		return err
 	}
-	for _, b := range m.Blocks {
+	for _, b := range m.WithChecks() {
 		if b.Type != "data" || len(b.Labels) != 2 || b.Labels[0] != "terraform_remote_state" {
 			continue
 		}
@@ -313,7 +348,7 @@ func (r *SensitiveVariableDefaultRule) Check(runner tflint.Runner) error {
 		if d == nil {
 			continue
 		}
-		if lit, ok := d.Expr.(*hclsyntax.LiteralValueExpr); ok && lit.Val.IsNull() {
+		if lit, ok := unparen(d.Expr).(*hclsyntax.LiteralValueExpr); ok && lit.Val.IsNull() {
 			continue
 		}
 		if err := runner.EmitIssue(r, fmt.Sprintf("variable %q is sensitive but has a default, which stores the value in "+

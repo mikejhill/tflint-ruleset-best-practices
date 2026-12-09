@@ -6,7 +6,7 @@ It covers three layers:
 
 - **Every module:** `depends_on` hygiene, naming, `count` vs `for_each`, hardcoded ARNs and AMI IDs, remote state, and secret defaults.
 - **Shared modules (libraries):** a master `create` switch that turns the whole module off, a `create_*` switch for each optional resource, no provider or backend configuration, minimum-only version constraints, and generated docs.
-- **Root configurations (where plan and apply run):** remote state with locking.
+- **Root configurations (where plan and apply run):** state in a remote backend.
 
 Rules run before `plan`, need no credentials or provider downloads, and fit editors, pre-commit, and CI.
 
@@ -38,13 +38,16 @@ Every rule is enabled with severity `error`. See [docs/rules](docs/rules/README.
 
 ## Install
 
-Requires TFLint v0.50 or later. Add the plugin to `.tflint.hcl` and run `tflint --init`:
+Requires TFLint v0.50 or later. The `signature` attribute below needs v0.62 or later; drop it on older versions. Add the plugin to `.tflint.hcl` and run `tflint --init`:
 
 ```hcl
 plugin "best-practices" {
   enabled = true
-  version = "0.1.0"
+  version = "0.1.0" # the latest release: github.com/mikejhill/tflint-ruleset-best-practices/releases
   source  = "github.com/mikejhill/tflint-ruleset-best-practices"
+
+  # Refuse a release without a valid GitHub artifact attestation (TFLint v0.62+).
+  signature = "attestation"
 
   # Folders, relative to where TFLint starts, that hold shared modules and root
   # configurations. Glob syntax per path segment (Go path.Match). Rules scoped to
@@ -54,14 +57,16 @@ plugin "best-practices" {
 }
 ```
 
-`tflint --init` verifies the release's GitHub artifact attestation before installing it.
+Every release carries GitHub artifact attestations. `signature = "attestation"` makes `tflint --init` refuse to install a release whose attestation does not verify.
 
 Then lint every module:
 
 ```sh
 tflint --init
-tflint --recursive
+tflint --recursive --config "$(pwd)/.tflint.hcl"
 ```
+
+Pass the config by absolute path: with `--recursive`, TFLint looks for `.tflint.hcl` in each module folder, so a relative or default config applies only where a copy exists.
 
 ### Recommended companion configuration
 
@@ -108,10 +113,10 @@ Suppress one finding where the exception is deliberate, and say why:
 
 ## Limitations
 
-- Only native syntax (`*.tf`) is read. JSON configuration (`*.tf.json`) is skipped.
-- TFLint does not read OpenTofu `*.tofu` files.
+- Rules analyze native syntax (`*.tf`). JSON configuration (`*.tf.json`) is only consulted so that rules reporting something missing (`variable "create"`, a backend) do not fire when JSON declares it.
+- TFLint does not pass OpenTofu `*.tofu` files to plugins. In a folder that has any, `depends_on_redundant` and the rules reporting something missing stay silent, because the effective configuration is unknown.
 - Override files (`*_override.tf`) are read as ordinary files, not merged.
-- Each module is analyzed alone. References stop at module boundaries; run `tflint --recursive` to check child modules.
+- Each module is analyzed alone. References stop at module boundaries. Scope globs match the module's own folder, also for child modules TFLint calls with `call_module_type`. Check child modules with `tflint --recursive --config "$(pwd)/.tflint.hcl"`, which runs every module folder with the scope globs resolved from where TFLint starts.
 
 ## Design
 

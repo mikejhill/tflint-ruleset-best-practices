@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 
 	"github.com/terraform-linters/tflint-plugin-sdk/hclext"
 	"github.com/terraform-linters/tflint-plugin-sdk/tflint"
@@ -101,19 +102,58 @@ func (r *RuleSet) ApplyConfig(body *hclext.BodyContent) error {
 	return nil
 }
 
-// moduleDir returns the folder of the module under inspection, relative to the folder TFLint
-// was started in, with forward slashes. TFLint runs each module (and its plugins) from the
-// module's own folder, so that folder is the working directory.
+// readDir is replaced in tests.
+var readDir = os.ReadDir
+
+// moduleFolder returns the absolute folder of the module under inspection. The plugin
+// process does not run in that folder (--chdir, recursive workers, or a called child module
+// with call_module_type), so the folder comes from the module's own files. TFLint names them
+// relative to the folder it was started in, which GetOriginalwd returns.
+func moduleFolder(runner tflint.Runner) (string, error) {
+	orig, err := runner.GetOriginalwd()
+	if err != nil {
+		return "", err
+	}
+	files, err := runner.GetFiles()
+	if err != nil {
+		return "", err
+	}
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	return folderOf(orig, names), nil
+}
+
+// folderOf returns the absolute folder of a module from its file names, which are relative
+// to orig unless absolute. With no files it falls back to the working directory.
+func folderOf(orig string, names []string) string {
+	if len(names) == 0 {
+		if cwd, err := os.Getwd(); err == nil {
+			return cwd
+		}
+		return orig
+	}
+	sort.Strings(names)
+	name := names[0]
+	if !filepath.IsAbs(name) {
+		name = filepath.Join(orig, name)
+	}
+	return filepath.Dir(filepath.Clean(name))
+}
+
+// moduleDir returns the folder of the module under inspection relative to the folder TFLint
+// was started in, with forward slashes.
 func moduleDir(runner tflint.Runner) (string, error) {
 	orig, err := runner.GetOriginalwd()
 	if err != nil {
 		return "", err
 	}
-	cwd, err := os.Getwd()
+	dir, err := moduleFolder(runner)
 	if err != nil {
 		return "", err
 	}
-	rel, err := filepath.Rel(orig, cwd)
+	rel, err := filepath.Rel(orig, dir)
 	if err != nil {
 		return "", nil
 	}

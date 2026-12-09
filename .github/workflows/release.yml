@@ -48,7 +48,7 @@ jobs:
       # Default identity: a GitHub App (see "Checks on the Release PR").
       - id: app-token
         if: env.RELEASE_IDENTITY == 'app'
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
@@ -83,7 +83,7 @@ jobs:
               exit 1 ;;
           esac
       - id: release
-        uses: googleapis/release-please-action@v5
+        uses: googleapis/release-please-action@21a2b05a5faf3c5fea4996318c611f7d506ce848 # v5.0.1
         with:
           token: ${{ steps.app-token.outputs.token || secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
           config-file: release-please-config.json

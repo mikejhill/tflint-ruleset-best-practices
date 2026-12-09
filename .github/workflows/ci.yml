@@ -89,7 +89,12 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - run: make dist VERSION=0.0.0-ci
+      - name: Rebuilding under another umask yields identical archives
+        run: |
+          (umask 077 && make dist VERSION=0.0.0-ci)
+          cp release-files/checksums.txt "$RUNNER_TEMP/first.txt"
+          (umask 022 && make dist VERSION=0.0.0-ci)
+          diff "$RUNNER_TEMP/first.txt" release-files/checksums.txt
       - name: Every platform archive is present
         run: test "$(ls release-files/*.zip | wc -l)" -eq 9 && cat release-files/checksums.txt
 
