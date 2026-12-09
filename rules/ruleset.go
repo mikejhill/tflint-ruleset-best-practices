@@ -106,9 +106,8 @@ func (r *RuleSet) ApplyConfig(body *hclext.BodyContent) error {
 var readDir = os.ReadDir
 
 // moduleFolder returns the absolute folder of the module under inspection. The plugin
-// process runs in the folder TFLint inspects first, but with call_module_type TFLint also
-// hands it called child modules, so the folder comes from the module's own files, whose
-// names are relative to the working directory.
+// process does not run in that folder (--chdir, or a called child module with
+// call_module_type), so the folder comes from the module's own files.
 func moduleFolder(runner tflint.Runner) (string, error) {
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -126,11 +125,22 @@ func moduleFolder(runner tflint.Runner) (string, error) {
 		return cwd, nil
 	}
 	sort.Strings(names)
-	dir := filepath.Dir(names[0])
-	if !filepath.IsAbs(dir) {
-		dir = filepath.Join(cwd, dir)
+	name := names[0]
+	if filepath.IsAbs(name) {
+		return filepath.Dir(name), nil
 	}
-	return filepath.Clean(dir), nil
+	// TFLint names files relative to the folder it started in (--chdir moves the process but
+	// not the names) or to the working directory; take the base where the file exists.
+	bases := []string{cwd}
+	if orig, err := runner.GetOriginalwd(); err == nil {
+		bases = []string{orig, cwd}
+	}
+	for _, base := range bases {
+		if _, err := os.Stat(filepath.Join(base, name)); err == nil {
+			return filepath.Dir(filepath.Join(base, name)), nil
+		}
+	}
+	return filepath.Dir(filepath.Join(cwd, name)), nil
 }
 
 // moduleDir returns the folder of the module under inspection relative to the folder TFLint
