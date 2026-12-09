@@ -1106,3 +1106,154 @@ func TestModuleDirFollowsFiles(t *testing.T) {
 		t.Fatalf("child module must match modules/*: %v %v", ok, err)
 	}
 }
+
+// ---------------------------------------------------------------- review round 4
+
+func TestFolderOfUsesStartFolder(t *testing.T) {
+	orig := filepath.Join(string(filepath.Separator), "repo")
+	cases := map[string]string{
+		"main.tf":                     orig,
+		"live/prod/main.tf":           filepath.Join(orig, "live", "prod"),
+		"modules/queue/main.tf":       filepath.Join(orig, "modules", "queue"),
+		"live/prod/.terraform/m/n.tf": filepath.Join(orig, "live", "prod", ".terraform", "m"),
+		"../other/main.tf":            filepath.Join(string(filepath.Separator), "other"),
+	}
+	for name, want := range cases {
+		if got := folderOf(orig, []string{filepath.FromSlash(name)}); got != want {
+			t.Errorf("folderOf(%q) = %q, want %q", name, got, want)
+		}
+	}
+}
+
+func withDir(t *testing.T, names []string, err error) {
+	t.Helper()
+	readDir = func(string) ([]os.DirEntry, error) {
+		out := make([]os.DirEntry, len(names))
+		for i, n := range names {
+			out[i] = fakeEntry{n}
+		}
+		return out, err
+	}
+	t.Cleanup(func() { readDir = os.ReadDir })
+}
+
+const redundantPair = `
+resource "terraform_data" "a" {}
+
+resource "terraform_data" "b" {
+  input = terraform_data.a.id
+
+  # Ordering.
+  depends_on = [terraform_data.a]
+}
+`
+
+func redundantIssues(t *testing.T) int {
+	t.Helper()
+	runner := helper.TestRunner(t, map[string]string{"main.tf": redundantPair})
+	if err := NewDependsOnRedundantRule().Check(runner); err != nil {
+		t.Fatal(err)
+	}
+	return len(runner.Issues)
+}
+
+func TestUnseenConfigurationSilencesRedundancy(t *testing.T) {
+	withDir(t, []string{"main.tf", "wiring.tofu"}, nil)
+	if n := redundantIssues(t); n != 0 {
+		t.Errorf("same-stem .tofu: %d issues", n)
+	}
+	withDir(t, nil, os.ErrPermission)
+	if n := redundantIssues(t); n != 0 {
+		t.Errorf("unreadable folder: %d issues", n)
+	}
+	withDir(t, []string{"main.tf", ".scratch_override.tofu"}, nil)
+	if n := redundantIssues(t); n != 1 {
+		t.Errorf("hidden files are ignored by Terraform and OpenTofu: %d issues", n)
+	}
+}
+
+func TestResourceNamedModuleKeepsItsKind(t *testing.T) {
+	expect(t, run(t, `
+module "x" {
+  source = "./x"
+  count  = 1
+}
+
+resource "terraform_data" "y" {
+  # Ordering.
+  depends_on = [resource.module.x[0], module.x[0]]
+}
+`, false))
+}
+
+func TestQuantityIsNotASwitch(t *testing.T) {
+	withReadme(t, readme)
+	n := sharedOKLines
+	expect(t, run(t, sharedOK+`
+variable "large" {
+  type    = bool
+  default = false
+}
+
+variable "enabled" {
+  type    = bool
+  default = true
+}
+
+resource "aws_iam_role" "sized" {
+  count = var.create ? (var.large ? 2 : 1) : 0
+}
+
+resource "aws_iam_role" "filtered" {
+  for_each = var.create ? { for k in ["one"] : k => k if var.enabled } : {}
+}
+`, true), fmt.Sprintf("shared_module_secondary_toggle:%d", n+12))
+}
+
+func TestCappedCountIsAToggle(t *testing.T) {
+	expect(t, run(t, `
+resource "terraform_data" "one" {
+  count = min(1, length(var.names))
+}
+
+resource "terraform_data" "maybe" {
+  count = try(1, length(var.names))
+}
+`, false))
+}
+
+func TestConstantArithmeticGateDoesNotUseFlag(t *testing.T) {
+	withReadme(t, readme)
+	expect(t, run(t, sharedOK+`
+variable "create_unused" {
+  type     = bool
+  default  = true
+  nullable = false
+}
+
+resource "aws_s3_bucket" "never" {
+  count = var.create_unused ? (1 - 1) : 0
+}
+`, true), fmt.Sprintf("shared_module_create_flag:%d", sharedOKLines+2))
+}
+
+func TestJSONOnlyCountsWhatItDeclares(t *testing.T) {
+	sharedPatterns, rootPatterns = []string{"."}, []string{"."}
+	t.Cleanup(func() { sharedPatterns, rootPatterns = nil, nil })
+	withReadme(t, readme)
+	main := "resource \"terraform_data\" \"this\" {\n  count = var.create ? 1 : 0\n}\n"
+	issues := func(rule tflint.Rule, json string) int {
+		runner := helper.TestRunner(t, map[string]string{"main.tf": main, "extra.tf.json": json})
+		if err := rule.Check(runner); err != nil {
+			t.Fatal(err)
+		}
+		return len(runner.Issues)
+	}
+	if n := issues(NewRootModuleBackendRule(), `{"terraform": {"required_version": ">= 1.10"}}`); n != 1 {
+		t.Errorf("required_version alone must not hide a missing backend: %d", n)
+	}
+	repeated := `{"variable": {"name": {"type": "string"}}, "variable": {"create": {"type": "bool"}}}`
+	if n := issues(NewSharedModuleCreateVariableRule(), repeated); n != 0 {
+		t.Errorf("repeated variable keys must merge: %d", n)
+	}
+}

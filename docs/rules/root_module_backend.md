@@ -6,7 +6,9 @@ Applies to: root configurations (folders matched by `root_modules`).
 
 ## Why
 
-Local state is a file wherever its path points. Its lock and durability depend on that filesystem, and access to it is all or nothing. Remote backends give teams and pipelines one shared copy with locking, versioning, encryption, and access control.
+A root configuration is where a team and its pipelines plan and apply, so its state needs to be one shared copy. The local backend leaves sharing, locking, durability, and access control to whatever filesystem holds the file. Remote backends provide them, and are what HashiCorp recommends for any shared configuration.
+
+The rule only checks that a non-local backend or a cloud block is declared. Whether that backend locks and encrypts depends on its settings.
 
 The rule checks that a remote backend is declared. Whether that backend locks (for example `use_lockfile` on S3) is up to its settings; turn locking on.
 

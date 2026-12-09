@@ -66,6 +66,12 @@ data "aws_iam_policy_document" "read" {
 module "queue" {
   source = "../../modules/queue"
 
+  queue_url = "https://sqs.us-east-1.amazonaws.com/000000000000/example"
+}
+
+module "app" {
+  source = "../../local/app"
+
   # Hidden dependency: logs must be writable first.
   depends_on = [aws_iam_role_policy_attachment.logs] # depends_on_module
 }

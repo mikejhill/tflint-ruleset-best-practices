@@ -34,14 +34,14 @@ func (r *RootModuleBackendRule) Check(runner tflint.Runner) error {
 			case nb.Type == "backend" && len(nb.Labels) == 1 && nb.Labels[0] != "local":
 				return nil
 			case nb.Type == "backend":
-				return runner.EmitIssue(r, "the local backend is not a shared, durable, access-controlled "+
-					"state store; use a remote backend with locking and encryption", nb.DefRange())
+				return runner.EmitIssue(r, "root configuration uses the local backend; declare a remote "+
+					"backend so every person and pipeline works from one shared state", nb.DefRange())
 			}
 		}
 	}
-	if m.JSON["terraform"] || m.JSON["*"] {
+	if m.JSON["backend"] || m.JSON["*"] {
 		return nil // it may be declared in a JSON file
 	}
-	return runner.EmitIssue(r, "declare a remote backend (terraform { backend \"...\" {} }) or a cloud block; "+
-		"without one, state stays in a local file rather than a shared, durable, access-controlled store", m.Blocks[0].Def)
+	return runner.EmitIssue(r, "root configuration declares no backend, so state stays local; "+
+		"declare a remote backend (terraform { backend \"...\" {} }) or a cloud block", m.Blocks[0].Def)
 }

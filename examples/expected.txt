@@ -1,3 +1,4 @@
+live/prod/main.tf:100 hardcoded_arn
 live/prod/main.tf:21 sensitive_variable_default
 live/prod/main.tf:29 name_repeats_type
 live/prod/main.tf:36 hardcoded_arn
@@ -7,9 +8,8 @@ live/prod/main.tf:5 root_module_backend
 live/prod/main.tf:53 depends_on_redundant
 live/prod/main.tf:53 depends_on_undocumented
 live/prod/main.tf:63 depends_on_data_source
-live/prod/main.tf:70 depends_on_module
+live/prod/main.tf:76 depends_on_module
 live/prod/main.tf:9 remote_state_data_source
-live/prod/main.tf:94 hardcoded_arn
 modules/queue/main.tf:11 shared_module_version_floor
 modules/queue/main.tf:15 shared_module_backend
 modules/queue/main.tf:18 shared_module_provider

@@ -15,7 +15,7 @@ Terraform's own tools check syntax, formatting, and types. Security scanners che
 
 ## Module scopes
 
-TFLint runs each module from its own folder, so the plugin knows which folder it is checking. The `shared_modules` and `root_modules` globs classify folders; unmatched folders get only the rules that apply everywhere.
+The plugin locates the module it is checking from the module's own file names, which TFLint gives relative to the folder it was started in. That works for `--chdir`, `--recursive` workers, and child modules called with `call_module_type`, none of which run the plugin from the module's folder. The `shared_modules` and `root_modules` globs classify folders; unmatched folders get only the rules that apply everywhere.
 
 | Scope | Owns | Must not |
 | --- | --- | --- |
@@ -36,8 +36,7 @@ The `depends_on_*` rules build a static graph per module:
 - A reference to `module.x.out` waits only for that output, so it never makes `depends_on = [module.x]` redundant.
 - A module call's input references order only the child objects that read those inputs, so they never make the call's own `depends_on` redundant, and paths do not pass through them.
 - A data source's `depends_on` also decides when it is read. Only a duplicate or a direct reference to the same managed resource makes an entry redundant there; paths through locals or other objects do not.
-- Objects that an override file also declares are skipped, and paths do not pass through them, because Terraform merges the two declarations. When the module folder holds an override file the plugin cannot read (JSON, or OpenTofu `.tofu`, which TFLint never passes on), the rule is silent.
-- The module's folder comes from its own files, not the process's working directory, because with `call_module_type` TFLint hands the plugin called child modules too. Scope globs and the README lookup use that folder.
+- Objects that an override file also declares are skipped, and paths do not pass through them, because Terraform merges the two declarations. When the module folder holds configuration the plugin never sees (a JSON override, or any OpenTofu `.tofu` file), or cannot be listed, the rule is silent.
 - A reference to one instance (`x.r[0].id`) waits for that instance only, while `depends_on = [x.r]` waits for every instance, so instance references never make a whole-object entry redundant. Paths still continue through the instance to what `x.r`'s configuration references.
 - Autofix is offered only when no comment sits inside or directly above the argument, so suppressions and explanations are never deleted.
 - `lifecycle`, `provisioner`, `connection`, `provider`, and `providers` add no edges. Their dependency semantics vary, and leaving them out can only hide a finding.

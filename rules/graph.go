@@ -63,9 +63,9 @@ type dependsOnEntry struct {
 // a finding (false negative), never invent one (false positive).
 type graph struct {
 	Nodes map[string]*node
-	// JSONOverride is true when an override file this plugin cannot read exists (JSON, or
-	// OpenTofu's .tofu, which TFLint never passes on). The merged result is unknown, so
-	// depends_on_redundant stays quiet.
+	// JSONOverride is true when the folder may hold configuration this graph cannot see: a
+	// JSON override, or any OpenTofu .tofu file (TFLint never passes those on). The effective
+	// configuration is unknown, so depends_on_redundant stays quiet.
 	JSONOverride bool
 }
 
@@ -245,18 +245,7 @@ func buildGraph(runner tflint.Runner) (*graph, error) {
 			n.Overridden = true
 		}
 	}
-	if dir, err := moduleFolder(runner); err == nil && dir != "" {
-		if entries, err := readDir(dir); err == nil {
-			for _, e := range entries {
-				name := e.Name()
-				// TFLint does not pass .tofu files or JSON to plugins; an override among them
-				// changes the merged configuration in ways this graph cannot see.
-				if isOverrideFile(name) && !strings.HasSuffix(name, ".tf") {
-					g.JSONOverride = true
-				}
-			}
-		}
-	}
+	g.JSONOverride = g.JSONOverride || unseenConfig(runner)
 	return g, nil
 }
 
@@ -382,13 +371,14 @@ func instanceRef(tr hcl.Traversal) bool {
 
 // traversalKey renders a traversal, keys included, for duplicate detection.
 func traversalKey(tr hcl.Traversal) string {
-	if tr.RootName() == "resource" && len(tr) > 1 {
-		// resource.TYPE.NAME is TYPE.NAME.
-		if a, ok := tr[1].(hcl.TraverseAttr); ok {
-			tr = append(hcl.Traversal{hcl.TraverseRoot{Name: a.Name}}, tr[2:]...)
-		}
-	}
 	var sb strings.Builder
+	switch tr.RootName() {
+	case "resource", "data", "ephemeral", "module", "local", "var":
+	default:
+		// TYPE.NAME is the short form of resource.TYPE.NAME; spell managed resources in
+		// full so resource.module.x[0] and module.x[0] stay distinct.
+		sb.WriteString("resource.")
+	}
 	for _, step := range tr {
 		switch s := step.(type) {
 		case hcl.TraverseRoot:
@@ -406,6 +396,31 @@ func traversalKey(tr hcl.Traversal) string {
 func hasIndex(tr hcl.Traversal) bool {
 	for _, step := range tr {
 		if _, ok := step.(hcl.TraverseIndex); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// unseenConfig reports whether the module folder may hold configuration TFLint does not pass
+// to plugins: any OpenTofu .tofu or .tofu.json file (OpenTofu loads it instead of a .tf file
+// with the same stem) or a JSON override file. It fails closed: an unreadable folder counts.
+func unseenConfig(runner tflint.Runner) bool {
+	dir, err := moduleFolder(runner)
+	if err != nil {
+		return true
+	}
+	entries, err := readDir(dir)
+	if err != nil {
+		return true
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || strings.HasPrefix(name, ".") {
+			continue // Terraform and OpenTofu ignore folders and hidden files
+		}
+		if strings.HasSuffix(name, ".tofu") || strings.HasSuffix(name, ".tofu.json") ||
+			(strings.HasSuffix(name, ".tf.json") && isOverrideFile(name)) {
 			return true
 		}
 	}

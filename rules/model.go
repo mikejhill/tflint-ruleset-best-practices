@@ -1,12 +1,12 @@
 package rules
 
 import (
-	"encoding/json"
 	"sort"
 
 	hcl "github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/terraform-linters/tflint-plugin-sdk/tflint"
+	"github.com/zclconf/go-cty/cty"
 )
 
 // Block is one top-level block of the module, in native syntax.
@@ -26,8 +26,8 @@ func (b *Block) Attr(name string) *hclsyntax.Attribute {
 // Module is the parsed content of the module under inspection.
 type Module struct {
 	Blocks []*Block
-	// JSON holds the top-level block types declared in the module's JSON files, which are
-	// otherwise not read, and JSONVariables the variable names. Rules that report something
+	// JSON records what the module's JSON files declare ("backend", or "*" when a file
+	// could not be read), and JSONVariables their variable names. Rules that report something
 	// missing stay quiet when it may be declared there.
 	JSON          map[string]bool
 	JSONVariables map[string]bool
@@ -69,7 +69,7 @@ func LoadModule(runner tflint.Runner) (*Module, error) {
 		file := files[name]
 		body, ok := file.Body.(*hclsyntax.Body)
 		if !ok {
-			m.readJSON(file.Bytes)
+			m.readJSON(file.Body)
 			continue
 		}
 		m.comments[name] = commentLines(file.Bytes, name)
@@ -99,26 +99,29 @@ func commentLines(src []byte, filename string) map[int]bool {
 	return lines
 }
 
-// readJSON records the top-level keys and variable names of a JSON configuration file. A file
-// that does not parse counts as declaring everything.
-func (m *Module) readJSON(src []byte) {
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal(src, &top); err != nil {
+// readJSON records which variables, and whether a backend or cloud block, a JSON file
+// declares, read through the HCL JSON body so repeated keys merge as Terraform merges them.
+// A file it cannot read counts as declaring everything.
+func (m *Module) readJSON(body hcl.Body) {
+	content, _, diags := body.PartialContent(&hcl.BodySchema{Blocks: []hcl.BlockHeaderSchema{
+		{Type: "variable", LabelNames: []string{"name"}},
+		{Type: "terraform"},
+	}})
+	if diags.HasErrors() {
 		m.JSON["*"] = true
 		return
 	}
-	for k, v := range top {
-		m.JSON[k] = true
-		if k != "variable" {
+	for _, b := range content.Blocks {
+		if b.Type == "variable" {
+			m.JSONVariables[b.Labels[0]] = true
 			continue
 		}
-		var vars map[string]json.RawMessage
-		if json.Unmarshal(v, &vars) != nil {
-			m.JSONVariables["*"] = true
-			continue
-		}
-		for name := range vars {
-			m.JSONVariables[name] = true
+		inner, _, diags := b.Body.PartialContent(&hcl.BodySchema{Blocks: []hcl.BlockHeaderSchema{
+			{Type: "backend", LabelNames: []string{"type"}},
+			{Type: "cloud"},
+		}})
+		if diags.HasErrors() || len(inner.Blocks) > 0 {
+			m.JSON["backend"] = true
 		}
 	}
 }
@@ -299,11 +302,21 @@ func (m *Module) conditionRefs(expr hclsyntax.Expression, cond bool, seen map[st
 	}
 	switch e := unparen(expr).(type) {
 	case *hclsyntax.ConditionalExpr:
-		for r := range m.conditionRefs(e.Condition, true, seen) {
-			out[r] = true
+		// A condition is a switch only if a branch is empty; otherwise it picks a size.
+		if isEmpty(e.TrueResult) || isEmpty(e.FalseResult) {
+			for r := range m.conditionRefs(e.Condition, true, seen) {
+				out[r] = true
+			}
 		}
 		for _, x := range []hclsyntax.Expression{e.TrueResult, e.FalseResult} {
 			for r := range m.conditionRefs(x, false, seen) {
+				out[r] = true
+			}
+		}
+	case *hclsyntax.ForExpr:
+		// An if filter can drop every element.
+		if e.CondExpr != nil {
+			for r := range m.conditionRefs(e.CondExpr, true, seen) {
 				out[r] = true
 			}
 		}
@@ -433,6 +446,21 @@ func isEmpty(expr hcl.Expression) bool {
 		switch e.Name {
 		case "toset", "tomap", "tolist":
 			return len(e.Args) == 1 && isEmpty(e.Args[0])
+		}
+	}
+	// Constant expressions such as 1 - 1.
+	if len(expr.Variables()) == 0 {
+		v, diags := expr.Value(nil)
+		if diags.HasErrors() || v.IsNull() || !v.IsKnown() {
+			return false
+		}
+		switch {
+		case v.Type() == cty.Number:
+			return v.AsBigFloat().Sign() == 0
+		case v.Type() == cty.Bool:
+			return v.False()
+		case v.CanIterateElements():
+			return v.LengthInt() == 0
 		}
 	}
 	return false

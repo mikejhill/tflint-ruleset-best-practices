@@ -106,10 +106,11 @@ func (r *RuleSet) ApplyConfig(body *hclext.BodyContent) error {
 var readDir = os.ReadDir
 
 // moduleFolder returns the absolute folder of the module under inspection. The plugin
-// process does not run in that folder (--chdir, or a called child module with
-// call_module_type), so the folder comes from the module's own files.
+// process does not run in that folder (--chdir, recursive workers, or a called child module
+// with call_module_type), so the folder comes from the module's own files. TFLint names them
+// relative to the folder it was started in, which GetOriginalwd returns.
 func moduleFolder(runner tflint.Runner) (string, error) {
-	cwd, err := os.Getwd()
+	orig, err := runner.GetOriginalwd()
 	if err != nil {
 		return "", err
 	}
@@ -121,26 +122,24 @@ func moduleFolder(runner tflint.Runner) (string, error) {
 	for name := range files {
 		names = append(names, name)
 	}
+	return folderOf(orig, names), nil
+}
+
+// folderOf returns the absolute folder of a module from its file names, which are relative
+// to orig unless absolute. With no files it falls back to the working directory.
+func folderOf(orig string, names []string) string {
 	if len(names) == 0 {
-		return cwd, nil
+		if cwd, err := os.Getwd(); err == nil {
+			return cwd
+		}
+		return orig
 	}
 	sort.Strings(names)
 	name := names[0]
-	if filepath.IsAbs(name) {
-		return filepath.Dir(name), nil
+	if !filepath.IsAbs(name) {
+		name = filepath.Join(orig, name)
 	}
-	// TFLint names files relative to the folder it started in (--chdir moves the process but
-	// not the names) or to the working directory; take the base where the file exists.
-	bases := []string{cwd}
-	if orig, err := runner.GetOriginalwd(); err == nil {
-		bases = []string{orig, cwd}
-	}
-	for _, base := range bases {
-		if _, err := os.Stat(filepath.Join(base, name)); err == nil {
-			return filepath.Dir(filepath.Join(base, name)), nil
-		}
-	}
-	return filepath.Dir(filepath.Join(cwd, name)), nil
+	return filepath.Dir(filepath.Clean(name))
 }
 
 // moduleDir returns the folder of the module under inspection relative to the folder TFLint

@@ -131,8 +131,20 @@ func (r *CountFromLengthRule) Check(runner tflint.Runner) error {
 func countIsLength(expr hclsyntax.Expression) bool {
 	switch e := unparen(expr).(type) {
 	case *hclsyntax.FunctionCallExpr:
-		if e.Name == "length" {
+		switch e.Name {
+		case "length":
 			return true
+		case "try", "can", "coalesce":
+			return false
+		case "min":
+			// min(1, length(x)) creates at most one instance: a toggle.
+			for _, a := range e.Args {
+				if v, d := a.Value(nil); !d.HasErrors() && v.Type() == cty.Number && v.IsKnown() && !v.IsNull() {
+					if f, _ := v.AsBigFloat().Float64(); f <= 1 {
+						return false
+					}
+				}
+			}
 		}
 		for _, a := range e.Args {
 			if countIsLength(a) {
