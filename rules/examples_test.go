@@ -60,7 +60,7 @@ func TestExamples(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(want) != got {
+	if strings.ReplaceAll(string(want), "\r\n", "\n") != got {
 		t.Errorf("findings differ from %s (rerun with -update after checking them):\n%s", path, got)
 	}
 }
