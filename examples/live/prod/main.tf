@@ -3,7 +3,7 @@
 # undocumented, so it carries no comment.
 
 terraform {
-  required_version = "~> 1.9"
+  required_version = "~> 1.10"
 }
 
 data "terraform_remote_state" "network" { # remote_state_data_source
@@ -72,8 +72,8 @@ module "queue" {
 
 # Blocks that describe state changes are not scanned: no hardcoded_arn here.
 import {
-  to = aws_iam_role.lambda_role
-  id = "arn:aws:iam::123456789012:role/example"
+  to = aws_iam_role_policy_attachment.logs
+  id = "example/arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
 }
 
 moved {
@@ -89,7 +89,7 @@ removed {
   }
 }
 
-# Ephemeral resources are checked like data sources.
-ephemeral "random_password" "db" {
-  length = 32
+# Ephemeral resources are scanned like resources.
+ephemeral "aws_secretsmanager_secret_version" "db" {
+  secret_id = "arn:aws:secretsmanager:us-east-1:123456789012:secret:db" # hardcoded_arn
 }

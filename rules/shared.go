@@ -3,6 +3,7 @@ package rules
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	hcl "github.com/hashicorp/hcl/v2"
@@ -39,7 +40,7 @@ func (r *SharedModuleCreateVariableRule) Check(runner tflint.Runner) error {
 		}
 		return runner.EmitIssue(r, `variable "create" needs type = bool, default = true, and nullable = false`, b.Def)
 	}
-	if m.HasJSON {
+	if m.JSONVariables["create"] || m.JSONVariables["*"] || m.JSON["*"] {
 		return nil // it may be declared in a JSON file
 	}
 	return runner.EmitIssue(r, `add variable "create" (type = bool, default = true, nullable = false) to switch the whole module off`,
@@ -148,8 +149,9 @@ func (r *SharedModuleCreateFlagRule) Check(runner tflint.Runner) error {
 		}
 		used := false
 		for _, g := range gates {
-			// The gate must read the flag; an always-empty gate (count = 0) is off for any flag.
-			if m.Closure(g)["variable."+name] && m.OffWhen(g, name, nil) {
+			// The gate must read the flag and depend on it: a gate that is always empty
+			// (count = 0, or flag ? 0 : 0) is off for any flag.
+			if m.Closure(g)["variable."+name] && m.OffWhen(g, name, nil) && !m.OffWhen(g, "", nil) {
 				used = true
 				break
 			}
@@ -187,18 +189,19 @@ func (r *SharedModuleSecondaryToggleRule) Check(runner tflint.Runner) error {
 		if b.Type != "resource" || len(b.Labels) != 2 {
 			continue
 		}
-		// A variable is a switch for this resource when setting it to false removes the
-		// resource; values that only fill a for_each map or a size are not switches.
+		// The variables a gate decides on are those in its conditions; values that only
+		// fill a for_each map or a size are not switches.
 		vars := map[string]bool{}
+		offByCreate := false
 		for _, g := range gateExprs(b) {
-			for ref := range m.Closure(g) {
-				name, ok := strings.CutPrefix(ref, "variable.")
-				if ok && m.OffWhen(g, name, nil) {
+			offByCreate = offByCreate || m.OffWhen(g, "create", nil)
+			for ref := range m.conditionRefs(g.(hclsyntax.Expression), isBoolGate(b, g), nil) {
+				if name, ok := strings.CutPrefix(ref, "variable."); ok {
 					vars[name] = true
 				}
 			}
 		}
-		if len(vars) != 1 || !vars["create"] {
+		if !offByCreate || len(vars) != 1 || !vars["create"] {
 			continue
 		}
 		first, ok := seen[b.Labels[0]]
@@ -213,6 +216,17 @@ func (r *SharedModuleSecondaryToggleRule) Check(runner tflint.Runner) error {
 		}
 	}
 	return nil
+}
+
+// isBoolGate reports whether a gate expression is itself a condition (a child module's create
+// input or lifecycle.enabled) rather than a count or for_each value.
+func isBoolGate(b *Block, g hcl.Expression) bool {
+	for _, n := range []string{"count", "for_each"} {
+		if a := b.Attr(n); a != nil && a.Expr == g {
+			return false
+		}
+	}
+	return true
 }
 
 // SharedModuleProviderRule forbids provider configuration in shared modules.
@@ -374,7 +388,11 @@ func (r *SharedModuleReadmeRule) Check(runner tflint.Runner) error {
 	if err != nil || len(m.Blocks) == 0 {
 		return err
 	}
-	text, _ := readFile("README.md")
+	dir, err := moduleFolder(runner)
+	if err != nil {
+		return err
+	}
+	text, _ := readFile(filepath.Join(dir, "README.md"))
 	if strings.Contains(string(text), "<!-- BEGIN_TF_DOCS -->") && strings.Contains(string(text), "<!-- END_TF_DOCS -->") {
 		return nil
 	}

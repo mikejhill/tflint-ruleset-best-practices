@@ -24,6 +24,10 @@ variable "create" { # shared_module_create_variable
   default = true
 }
 
+variable "queue_url" {
+  type = string
+}
+
 variable "create_policy" { # shared_module_create_flag: turns nothing off
   type    = bool
   default = true
@@ -42,6 +46,6 @@ resource "aws_sqs_queue" "dead_letter" { # shared_module_secondary_toggle
 }
 
 resource "aws_sqs_queue_policy" "this" { # shared_module_create_gate
-  queue_url = one(aws_sqs_queue.this[*].id)
+  queue_url = var.queue_url
   policy    = "{}"
 }

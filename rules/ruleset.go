@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 
 	"github.com/terraform-linters/tflint-plugin-sdk/hclext"
 	"github.com/terraform-linters/tflint-plugin-sdk/tflint"
@@ -101,19 +102,49 @@ func (r *RuleSet) ApplyConfig(body *hclext.BodyContent) error {
 	return nil
 }
 
-// moduleDir returns the folder of the module under inspection, relative to the folder TFLint
-// was started in, with forward slashes. TFLint runs each module (and its plugins) from the
-// module's own folder, so that folder is the working directory.
+// readDir is replaced in tests.
+var readDir = os.ReadDir
+
+// moduleFolder returns the absolute folder of the module under inspection. The plugin
+// process runs in the folder TFLint inspects first, but with call_module_type TFLint also
+// hands it called child modules, so the folder comes from the module's own files, whose
+// names are relative to the working directory.
+func moduleFolder(runner tflint.Runner) (string, error) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	files, err := runner.GetFiles()
+	if err != nil {
+		return "", err
+	}
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	if len(names) == 0 {
+		return cwd, nil
+	}
+	sort.Strings(names)
+	dir := filepath.Dir(names[0])
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(cwd, dir)
+	}
+	return filepath.Clean(dir), nil
+}
+
+// moduleDir returns the folder of the module under inspection relative to the folder TFLint
+// was started in, with forward slashes.
 func moduleDir(runner tflint.Runner) (string, error) {
 	orig, err := runner.GetOriginalwd()
 	if err != nil {
 		return "", err
 	}
-	cwd, err := os.Getwd()
+	dir, err := moduleFolder(runner)
 	if err != nil {
 		return "", err
 	}
-	rel, err := filepath.Rel(orig, cwd)
+	rel, err := filepath.Rel(orig, dir)
 	if err != nil {
 		return "", nil
 	}

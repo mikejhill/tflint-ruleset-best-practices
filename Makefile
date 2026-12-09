@@ -42,6 +42,7 @@ dist: clean
 	  out=dist/build/$${os}_$${arch}; mkdir -p $$out; \
 	  CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch go build -trimpath \
 	    -ldflags "-s -w -buildid= -X main.version=$(VERSION)" -o $$out/$(BINARY)$$ext .; \
+	  chmod 0755 $$out/$(BINARY)$$ext; \
 	  TZ=UTC touch -t 198001010000 $$out/$(BINARY)$$ext; \
 	  TZ=UTC zip -q -j -X release-files/$(BINARY)_$${os}_$${arch}.zip $$out/$(BINARY)$$ext; \
 	done

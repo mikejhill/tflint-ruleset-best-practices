@@ -6,7 +6,7 @@ Applies to: root configurations (folders matched by `root_modules`).
 
 ## Why
 
-Local state is a file on one machine. Other people and pipelines cannot read it or take its lock, so they plan against stale state or overwrite each other, and it is only as durable as that machine.
+Local state is a file wherever its path points. Its lock and durability depend on that filesystem, and access to it is all or nothing. Remote backends give teams and pipelines one shared copy with locking, versioning, encryption, and access control.
 
 The rule checks that a remote backend is declared. Whether that backend locks (for example `use_lockfile` on S3) is up to its settings; turn locking on.
 

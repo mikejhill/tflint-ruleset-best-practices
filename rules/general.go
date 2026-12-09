@@ -125,14 +125,27 @@ func (r *CountFromLengthRule) Check(runner tflint.Runner) error {
 	return nil
 }
 
-// countIsLength reports whether a count's value is a length() call, directly or as a
-// branch of a conditional.
+// countIsLength reports whether a count's value is computed from length(): directly, in
+// arithmetic, as a function argument, or as a branch of a conditional. length() inside a
+// condition or comparison only decides whether instances exist.
 func countIsLength(expr hclsyntax.Expression) bool {
 	switch e := unparen(expr).(type) {
 	case *hclsyntax.FunctionCallExpr:
-		return e.Name == "length"
+		if e.Name == "length" {
+			return true
+		}
+		for _, a := range e.Args {
+			if countIsLength(a) {
+				return true
+			}
+		}
 	case *hclsyntax.ConditionalExpr:
 		return countIsLength(e.TrueResult) || countIsLength(e.FalseResult)
+	case *hclsyntax.BinaryOpExpr:
+		switch e.Op {
+		case hclsyntax.OpAdd, hclsyntax.OpSubtract, hclsyntax.OpMultiply, hclsyntax.OpDivide, hclsyntax.OpModulo:
+			return countIsLength(e.LHS) || countIsLength(e.RHS)
+		}
 	}
 	return false
 }

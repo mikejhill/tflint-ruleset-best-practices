@@ -1,6 +1,7 @@
 package rules
 
 import (
+	"encoding/json"
 	"sort"
 
 	hcl "github.com/hashicorp/hcl/v2"
@@ -25,9 +26,11 @@ func (b *Block) Attr(name string) *hclsyntax.Attribute {
 // Module is the parsed content of the module under inspection.
 type Module struct {
 	Blocks []*Block
-	// HasJSON is true when the module also has JSON files, which are not read. Rules that
-	// report something missing stay quiet then, because it may be declared there.
-	HasJSON bool
+	// JSON holds the top-level block types declared in the module's JSON files, which are
+	// otherwise not read, and JSONVariables the variable names. Rules that report something
+	// missing stay quiet when it may be declared there.
+	JSON          map[string]bool
+	JSONVariables map[string]bool
 	// nodes maps a dependency address (aws_s3_bucket.this, data.x.y, module.m, local.l,
 	// variable.v, output.o) to the block or local attribute that declares it.
 	nodes map[string]bool
@@ -55,16 +58,18 @@ func LoadModule(runner tflint.Runner) (*Module, error) {
 	sort.Strings(names)
 
 	m := &Module{
-		nodes:    map[string]bool{},
-		edges:    map[string]map[string]bool{},
-		locals:   map[string]hclsyntax.Expression{},
-		comments: map[string]map[int]bool{},
+		JSON:          map[string]bool{},
+		JSONVariables: map[string]bool{},
+		nodes:         map[string]bool{},
+		edges:         map[string]map[string]bool{},
+		locals:        map[string]hclsyntax.Expression{},
+		comments:      map[string]map[int]bool{},
 	}
 	for _, name := range names {
 		file := files[name]
 		body, ok := file.Body.(*hclsyntax.Body)
 		if !ok {
-			m.HasJSON = true
+			m.readJSON(file.Bytes)
 			continue
 		}
 		m.comments[name] = commentLines(file.Bytes, name)
@@ -92,6 +97,30 @@ func commentLines(src []byte, filename string) map[int]bool {
 		}
 	}
 	return lines
+}
+
+// readJSON records the top-level keys and variable names of a JSON configuration file. A file
+// that does not parse counts as declaring everything.
+func (m *Module) readJSON(src []byte) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(src, &top); err != nil {
+		m.JSON["*"] = true
+		return
+	}
+	for k, v := range top {
+		m.JSON[k] = true
+		if k != "variable" {
+			continue
+		}
+		var vars map[string]json.RawMessage
+		if json.Unmarshal(v, &vars) != nil {
+			m.JSONVariables["*"] = true
+			continue
+		}
+		for name := range vars {
+			m.JSONVariables[name] = true
+		}
+	}
 }
 
 // WithChecks returns the top-level blocks followed by the data blocks nested in check blocks.
@@ -254,6 +283,46 @@ func copySet(s map[string]bool) map[string]bool {
 	out := map[string]bool{}
 	for k := range s {
 		out[k] = true
+	}
+	return out
+}
+
+// conditionRefs returns the references an expression decides on: everything in a condition
+// (cond true), and, in a value, the conditions of its conditionals, following locals.
+func (m *Module) conditionRefs(expr hclsyntax.Expression, cond bool, seen map[string]bool) map[string]bool {
+	out := map[string]bool{}
+	if cond {
+		for r := range m.Closure(expr) {
+			out[r] = true
+		}
+		return out
+	}
+	switch e := unparen(expr).(type) {
+	case *hclsyntax.ConditionalExpr:
+		for r := range m.conditionRefs(e.Condition, true, seen) {
+			out[r] = true
+		}
+		for _, x := range []hclsyntax.Expression{e.TrueResult, e.FalseResult} {
+			for r := range m.conditionRefs(x, false, seen) {
+				out[r] = true
+			}
+		}
+	case *hclsyntax.ScopeTraversalExpr:
+		if e.Traversal.RootName() != "local" || len(e.Traversal) < 2 {
+			break
+		}
+		attr, ok := e.Traversal[1].(hcl.TraverseAttr)
+		key := "local." + attr.Name
+		if !ok || seen[key] {
+			break
+		}
+		if le, ok := m.locals[key].(hclsyntax.Expression); ok {
+			next := copySet(seen)
+			next[key] = true
+			for r := range m.conditionRefs(le, false, next) {
+				out[r] = true
+			}
+		}
 	}
 	return out
 }

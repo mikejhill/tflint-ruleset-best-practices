@@ -43,7 +43,7 @@ Requires TFLint v0.50 or later. The `signature` attribute below needs v0.62 or l
 ```hcl
 plugin "best-practices" {
   enabled = true
-  version = "0.1.0"
+  version = "0.1.0" # the latest release: github.com/mikejhill/tflint-ruleset-best-practices/releases
   source  = "github.com/mikejhill/tflint-ruleset-best-practices"
 
   # Refuse a release without a valid GitHub artifact attestation (TFLint v0.62+).

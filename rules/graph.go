@@ -32,9 +32,6 @@ type node struct {
 	// behind that instance only, so it never stands in for depends_on = [x.r], but the
 	// instance still waits for everything x.r's configuration references.
 	Refs map[string][]hcl.Range
-	// MetaRefs holds a module call's count and for_each references, which order the
-	// whole call.
-	MetaRefs map[string][]hcl.Range
 	// DependsOn is the parsed depends_on argument, if present.
 	DependsOn *dependsOn
 	// Overridden marks an object that an override file (override.tf, *_override.tf) also
@@ -66,8 +63,9 @@ type dependsOnEntry struct {
 // a finding (false negative), never invent one (false positive).
 type graph struct {
 	Nodes map[string]*node
-	// JSONOverride is true when a JSON override file exists. JSON is not read, so the
-	// merged result is unknown and the depends_on rules stay quiet.
+	// JSONOverride is true when an override file this plugin cannot read exists (JSON, or
+	// OpenTofu's .tofu, which TFLint never passes on). The merged result is unknown, so
+	// depends_on_redundant stays quiet.
 	JSONOverride bool
 }
 
@@ -127,11 +125,12 @@ func (n *node) edges(skipAddr string) []string {
 }
 
 // implicitRefs returns the references that order the whole object behind their targets.
-// A module call's input references order only the child objects that read those inputs,
-// so they never stand in for depends_on on the call.
+// A module call's references never stand in for depends_on on the call: inputs order only
+// the child objects that read them, and even count and for_each, which order the whole
+// call, leave the child's data sources free to read at plan time, which depends_on prevents.
 func (n *node) implicitRefs() map[string][]hcl.Range {
 	if n.Kind == kindModule {
-		return n.MetaRefs
+		return nil
 	}
 	return n.Refs
 }
@@ -246,6 +245,18 @@ func buildGraph(runner tflint.Runner) (*graph, error) {
 			n.Overridden = true
 		}
 	}
+	if dir, err := moduleFolder(runner); err == nil && dir != "" {
+		if entries, err := readDir(dir); err == nil {
+			for _, e := range entries {
+				name := e.Name()
+				// TFLint does not pass .tofu files or JSON to plugins; an override among them
+				// changes the merged configuration in ways this graph cannot see.
+				if isOverrideFile(name) && !strings.HasSuffix(name, ".tf") {
+					g.JSONOverride = true
+				}
+			}
+		}
+	}
 	return g, nil
 }
 
@@ -263,15 +274,12 @@ var (
 )
 
 func newBlockNode(addr, kind string, block *hclsyntax.Block) *node {
-	n := &node{Addr: addr, Kind: kind, Block: block, Refs: map[string][]hcl.Range{}, MetaRefs: map[string][]hcl.Range{}}
+	n := &node{Addr: addr, Kind: kind, Block: block, Refs: map[string][]hcl.Range{}}
 	for name, attr := range block.Body.Attributes {
 		if ignoredTopAttrs[name] || (kind == kindModule && ignoredModuleAttrs[name]) {
 			continue
 		}
 		addExprRefs(attr.Expr, n.Refs, nil)
-		if kind == kindModule && (name == "count" || name == "for_each") {
-			addExprRefs(attr.Expr, n.MetaRefs, nil)
-		}
 	}
 	for _, child := range block.Body.Blocks {
 		if ignoredTopBlocks[child.Type] {
@@ -374,6 +382,12 @@ func instanceRef(tr hcl.Traversal) bool {
 
 // traversalKey renders a traversal, keys included, for duplicate detection.
 func traversalKey(tr hcl.Traversal) string {
+	if tr.RootName() == "resource" && len(tr) > 1 {
+		// resource.TYPE.NAME is TYPE.NAME.
+		if a, ok := tr[1].(hcl.TraverseAttr); ok {
+			tr = append(hcl.Traversal{hcl.TraverseRoot{Name: a.Name}}, tr[2:]...)
+		}
+	}
 	var sb strings.Builder
 	for _, step := range tr {
 		switch s := step.(type) {

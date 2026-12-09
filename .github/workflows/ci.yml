@@ -90,6 +90,11 @@ jobs:
         with:
           go-version-file: go.mod
       - run: make dist VERSION=0.0.0-ci
+      - name: Rebuilding yields identical archives
+        run: |
+          cp release-files/checksums.txt "$RUNNER_TEMP/first.txt"
+          make dist VERSION=0.0.0-ci
+          diff "$RUNNER_TEMP/first.txt" release-files/checksums.txt
       - name: Every platform archive is present
         run: test "$(ls release-files/*.zip | wc -l)" -eq 9 && cat release-files/checksums.txt
 
