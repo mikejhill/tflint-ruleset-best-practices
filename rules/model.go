@@ -316,7 +316,7 @@ func (m *Module) conditionRefs(expr hclsyntax.Expression, cond bool, seen map[st
 		if !ok || seen[key] {
 			break
 		}
-		if le, ok := m.locals[key].(hclsyntax.Expression); ok {
+		if le, ok := m.locals[key]; ok {
 			next := copySet(seen)
 			next[key] = true
 			for r := range m.conditionRefs(le, false, next) {
