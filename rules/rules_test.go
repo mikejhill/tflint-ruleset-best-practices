@@ -1252,8 +1252,83 @@ func TestJSONOnlyCountsWhatItDeclares(t *testing.T) {
 	if n := issues(NewRootModuleBackendRule(), `{"terraform": {"required_version": ">= 1.10"}}`); n != 1 {
 		t.Errorf("required_version alone must not hide a missing backend: %d", n)
 	}
-	repeated := `{"variable": {"name": {"type": "string"}}, "variable": {"create": {"type": "bool"}}}`
+	repeated := `{"variable": {"create": {"type": "bool"}}, "variable": {"name": {"type": "string"}}}`
 	if n := issues(NewSharedModuleCreateVariableRule(), repeated); n != 0 {
 		t.Errorf("repeated variable keys must merge: %d", n)
+	}
+}
+
+// ---------------------------------------------------------------- review round 5
+
+func TestResourceTypeNamedModuleIsNotTheModuleCall(t *testing.T) {
+	expect(t, run(t, `
+module "x" {
+  source = "./x"
+}
+
+resource "module" "x" {}
+
+resource "terraform_data" "y" {
+  # Ordering.
+  depends_on = [resource.module.x, module.x]
+}
+`, false))
+}
+
+func TestCountLengthInsideTry(t *testing.T) {
+	expect(t, run(t, `
+resource "terraform_data" "a" {
+  count = try(length(var.names), 0)
+}
+
+resource "terraform_data" "b" {
+  count = coalesce(length(var.names), 0)
+}
+`, false), "count_from_length:3", "count_from_length:7")
+}
+
+func TestSwitchThroughLocalZero(t *testing.T) {
+	withReadme(t, readme)
+	expect(t, run(t, sharedOK+`
+locals {
+  zero = 0
+}
+
+variable "enabled" {
+  type    = bool
+  default = true
+}
+
+resource "aws_iam_role" "local_zero" {
+  count = var.create ? (var.enabled ? 1 : local.zero) : 0
+}
+`, true))
+}
+
+func TestFilterReadingElementIsNotASwitch(t *testing.T) {
+	withReadme(t, readme)
+	n := sharedOKLines
+	expect(t, run(t, sharedOK+`
+variable "extra" {
+  type    = bool
+  default = false
+}
+
+resource "aws_iam_role" "partial" {
+  for_each = var.create ? { for k in ["base", "extra"] : k => k if k == "base" || var.extra } : {}
+}
+`, true), fmt.Sprintf("shared_module_secondary_toggle:%d", n+7))
+}
+
+func TestTofuFilesSilencePresenceRules(t *testing.T) {
+	rootPatterns = []string{"."}
+	t.Cleanup(func() { rootPatterns = nil })
+	withDir(t, []string{"main.tf", "backend.tofu"}, nil)
+	runner := helper.TestRunner(t, map[string]string{"main.tf": "resource \"terraform_data\" \"this\" {}\n"})
+	if err := NewRootModuleBackendRule().Check(runner); err != nil {
+		t.Fatal(err)
+	}
+	if len(runner.Issues) != 0 {
+		t.Errorf("backend may be in backend.tofu: %v", runner.Issues)
 	}
 }

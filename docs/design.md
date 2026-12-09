@@ -15,7 +15,7 @@ Terraform's own tools check syntax, formatting, and types. Security scanners che
 
 ## Module scopes
 
-The plugin locates the module it is checking from the module's own file names, which TFLint gives relative to the folder it was started in. That works for `--chdir`, `--recursive` workers, and child modules called with `call_module_type`, none of which run the plugin from the module's folder. The `shared_modules` and `root_modules` globs classify folders; unmatched folders get only the rules that apply everywhere.
+The plugin locates the module it is checking from the module's own file names, which TFLint gives relative to the folder it was started in. That works however TFLint runs: from the start folder, with `--chdir` or in `--recursive` workers (the process moves to the target folder but names stay relative to the start folder), and for child modules called with `call_module_type` (inspected from the caller's process). The `shared_modules` and `root_modules` globs classify folders; unmatched folders get only the rules that apply everywhere.
 
 | Scope | Owns | Must not |
 | --- | --- | --- |

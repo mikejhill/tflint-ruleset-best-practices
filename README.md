@@ -114,7 +114,7 @@ Suppress one finding where the exception is deliberate, and say why:
 ## Limitations
 
 - Rules analyze native syntax (`*.tf`). JSON configuration (`*.tf.json`) is only consulted so that rules reporting something missing (`variable "create"`, a backend) do not fire when JSON declares it.
-- TFLint does not pass OpenTofu `*.tofu` files to plugins. In a folder that has any, `depends_on_redundant` stays silent, because the effective configuration is unknown.
+- TFLint does not pass OpenTofu `*.tofu` files to plugins. In a folder that has any, `depends_on_redundant` and the rules reporting something missing stay silent, because the effective configuration is unknown.
 - Override files (`*_override.tf`) are read as ordinary files, not merged.
 - Each module is analyzed alone. References stop at module boundaries. Scope globs match the module's own folder, also for child modules TFLint calls with `call_module_type`. Check child modules with `tflint --recursive --config "$(pwd)/.tflint.hcl"`, which runs every module folder with the scope globs resolved from where TFLint starts.
 

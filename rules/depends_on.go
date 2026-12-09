@@ -145,6 +145,9 @@ func planRemovals(d *dependsOn, reasons []string) []func(tflint.Fixer) error {
 
 // isManaged reports whether an address names a managed resource.
 func isManaged(addr string) bool {
+	if strings.HasPrefix(addr, "resource.") {
+		return true
+	}
 	return !strings.HasPrefix(addr, "data.") && !strings.HasPrefix(addr, "ephemeral.") &&
 		!strings.HasPrefix(addr, "module.") && !strings.HasPrefix(addr, "local.")
 }

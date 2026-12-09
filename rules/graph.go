@@ -219,10 +219,10 @@ func buildGraph(runner tflint.Runner) (*graph, error) {
 				if len(block.Labels) != 2 {
 					continue
 				}
-				addr := block.Labels[0] + "." + block.Labels[1]
+				addr := managedAddr(block.Labels[0], block.Labels[1])
 				kind := kindResource
 				if block.Type != "resource" {
-					addr = block.Type + "." + addr
+					addr = block.Type + "." + block.Labels[0] + "." + block.Labels[1]
 					kind = block.Type
 				}
 				add(newBlockNode(addr, kind, block))
@@ -392,6 +392,23 @@ func traversalKey(tr hcl.Traversal) string {
 	return sb.String()
 }
 
+// reservedRoots are reference roots that are not resource types; a managed resource whose
+// type has one of these names can only be referenced as resource.TYPE.NAME.
+var reservedRoots = map[string]bool{
+	"module": true, "data": true, "ephemeral": true, "local": true, "var": true, "count": true,
+	"each": true, "self": true, "path": true, "terraform": true, "resource": true,
+}
+
+// managedAddr returns the graph address of a managed resource, keeping the resource. prefix
+// when the type name would otherwise read as another kind of address (resource.module.x vs
+// module.x).
+func managedAddr(typ, name string) string {
+	if reservedRoots[typ] {
+		return "resource." + typ + "." + name
+	}
+	return typ + "." + name
+}
+
 // hasIndex reports whether a traversal selects an instance ([0], ["key"]).
 func hasIndex(tr hcl.Traversal) bool {
 	for _, step := range tr {
@@ -406,6 +423,23 @@ func hasIndex(tr hcl.Traversal) bool {
 // to plugins: any OpenTofu .tofu or .tofu.json file (OpenTofu loads it instead of a .tf file
 // with the same stem) or a JSON override file. It fails closed: an unreadable folder counts.
 func unseenConfig(runner tflint.Runner) bool {
+	return folderHas(runner, func(name string) bool {
+		return strings.HasSuffix(name, ".tofu") || strings.HasSuffix(name, ".tofu.json") ||
+			(strings.HasSuffix(name, ".tf.json") && isOverrideFile(name))
+	})
+}
+
+// hasTofuFiles reports whether the module folder holds OpenTofu files, which TFLint does not
+// pass to plugins, or cannot be listed.
+func hasTofuFiles(runner tflint.Runner) bool {
+	return folderHas(runner, func(name string) bool {
+		return strings.HasSuffix(name, ".tofu") || strings.HasSuffix(name, ".tofu.json")
+	})
+}
+
+// folderHas reports whether the module folder holds a visible file matching match. It fails
+// closed: an unreadable folder counts.
+func folderHas(runner tflint.Runner, match func(string) bool) bool {
 	dir, err := moduleFolder(runner)
 	if err != nil {
 		return true
@@ -419,8 +453,7 @@ func unseenConfig(runner tflint.Runner) bool {
 		if e.IsDir() || strings.HasPrefix(name, ".") {
 			continue // Terraform and OpenTofu ignore folders and hidden files
 		}
-		if strings.HasSuffix(name, ".tofu") || strings.HasSuffix(name, ".tofu.json") ||
-			(strings.HasSuffix(name, ".tf.json") && isOverrideFile(name)) {
+		if match(name) {
 			return true
 		}
 	}
@@ -486,7 +519,7 @@ func referenceAddr(tr hcl.Traversal) string {
 	case "resource":
 		// resource.TYPE.NAME is the explicit form of TYPE.NAME.
 		if len(names) >= 2 {
-			return names[0] + "." + names[1]
+			return managedAddr(names[0], names[1])
 		}
 	default:
 		if len(names) >= 1 {
@@ -514,7 +547,7 @@ func dependsOnAddr(tr hcl.Traversal) string {
 		}
 	case "resource":
 		if len(names) >= 2 {
-			return names[0] + "." + names[1]
+			return managedAddr(names[0], names[1])
 		}
 	case "count", "each", "self", "path", "terraform", "var", "local":
 		return ""

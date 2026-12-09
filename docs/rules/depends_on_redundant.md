@@ -65,7 +65,7 @@ Removing every flagged entry at once is safe. In an acyclic graph, an edge impli
 - References to **module outputs** (`module.m.out`) do not imply `depends_on = [module.m]`, which waits for *every* object in the module.
 - A **module call's references** never make the call's own `depends_on` redundant: inputs order only the child objects that read them, and although `count` and `for_each` order the whole call, `depends_on` also keeps the child's data sources from reading at plan time.
 - On **data sources and ephemeral resources**, `depends_on` also decides when they are read or opened. Only duplicates and direct references to the same managed resource count; paths through locals or other objects do not.
-- Objects also declared in an **override file** are skipped. The rule is silent for the whole module when its folder holds a JSON override file or any OpenTofu `.tofu` file (TFLint passes neither to plugins, and OpenTofu prefers a `.tofu` file over a `.tf` file with the same name), or when the folder cannot be listed.
+- Objects also declared in an **override file** are skipped. The rule is silent for the whole module when its folder holds a JSON override file or any OpenTofu `.tofu` file (this rule does not model JSON, TFLint does not pass `.tofu` files to plugins, and OpenTofu prefers a `.tofu` file over a `.tf` file with the same name), or when the folder cannot be listed.
 - `lifecycle` (`replace_triggered_by`, `precondition`, `postcondition`), `provisioner`, `connection`.
 - `provider` / `providers` meta-arguments and provider configuration.
 - `var.*` (inputs have no in-module dependencies).

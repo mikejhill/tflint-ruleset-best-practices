@@ -39,8 +39,8 @@ func (r *RootModuleBackendRule) Check(runner tflint.Runner) error {
 			}
 		}
 	}
-	if m.JSON["backend"] || m.JSON["*"] {
-		return nil // it may be declared in a JSON file
+	if m.JSON["backend"] || m.JSON["*"] || hasTofuFiles(runner) {
+		return nil // it may be declared in a JSON or OpenTofu file
 	}
 	return runner.EmitIssue(r, "root configuration declares no backend, so state stays local; "+
 		"declare a remote backend (terraform { backend \"...\" {} }) or a cloud block", m.Blocks[0].Def)

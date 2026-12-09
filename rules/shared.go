@@ -40,8 +40,8 @@ func (r *SharedModuleCreateVariableRule) Check(runner tflint.Runner) error {
 		}
 		return runner.EmitIssue(r, `variable "create" needs type = bool, default = true, and nullable = false`, b.Def)
 	}
-	if m.JSONVariables["create"] || m.JSONVariables["*"] || m.JSON["*"] {
-		return nil // it may be declared in a JSON file
+	if m.JSONVariables["create"] || m.JSONVariables["*"] || m.JSON["*"] || hasTofuFiles(runner) {
+		return nil // it may be declared in a JSON or OpenTofu file
 	}
 	return runner.EmitIssue(r, `add variable "create" (type = bool, default = true, nullable = false) to switch the whole module off`,
 		m.Blocks[0].Def)

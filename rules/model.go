@@ -303,7 +303,7 @@ func (m *Module) conditionRefs(expr hclsyntax.Expression, cond bool, seen map[st
 	switch e := unparen(expr).(type) {
 	case *hclsyntax.ConditionalExpr:
 		// A condition is a switch only if a branch is empty; otherwise it picks a size.
-		if isEmpty(e.TrueResult) || isEmpty(e.FalseResult) {
+		if m.emptyValue(e.TrueResult, nil) || m.emptyValue(e.FalseResult, nil) {
 			for r := range m.conditionRefs(e.Condition, true, seen) {
 				out[r] = true
 			}
@@ -314,8 +314,9 @@ func (m *Module) conditionRefs(expr hclsyntax.Expression, cond bool, seen map[st
 			}
 		}
 	case *hclsyntax.ForExpr:
-		// An if filter can drop every element.
-		if e.CondExpr != nil {
+		// An if filter that does not look at the element is on or off for all of them: a
+		// switch. One that reads the element (k == "base" || ...) may always keep some.
+		if e.CondExpr != nil && !readsAny(e.CondExpr, e.KeyVar, e.ValVar) {
 			for r := range m.conditionRefs(e.CondExpr, true, seen) {
 				out[r] = true
 			}
@@ -338,6 +339,41 @@ func (m *Module) conditionRefs(expr hclsyntax.Expression, cond bool, seen map[st
 		}
 	}
 	return out
+}
+
+// emptyValue is isEmpty that also follows locals.
+func (m *Module) emptyValue(expr hclsyntax.Expression, seen map[string]bool) bool {
+	if isEmpty(expr) {
+		return true
+	}
+	t, ok := unparen(expr).(*hclsyntax.ScopeTraversalExpr)
+	if !ok || t.Traversal.RootName() != "local" || len(t.Traversal) != 2 {
+		return false
+	}
+	attr, ok := t.Traversal[1].(hcl.TraverseAttr)
+	key := "local." + attr.Name
+	if !ok || seen[key] {
+		return false
+	}
+	le, ok := m.locals[key]
+	if !ok {
+		return false
+	}
+	next := copySet(seen)
+	next[key] = true
+	return m.emptyValue(le, next)
+}
+
+// readsAny reports whether expr references any of the given names (empty names ignored).
+func readsAny(expr hclsyntax.Expression, names ...string) bool {
+	for _, t := range expr.Variables() {
+		for _, n := range names {
+			if n != "" && t.RootName() == n {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // HasComment reports whether any line in [from, to] of file holds a comment.

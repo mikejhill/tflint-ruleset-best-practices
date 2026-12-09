@@ -134,8 +134,12 @@ func countIsLength(expr hclsyntax.Expression) bool {
 		switch e.Name {
 		case "length":
 			return true
-		case "try", "can", "coalesce":
+		case "can":
 			return false
+		case "try", "coalesce":
+			// The first argument that succeeds (try) or is not null (coalesce) is the value;
+			// later arguments are fallbacks.
+			return len(e.Args) > 0 && countIsLength(e.Args[0])
 		case "min":
 			// min(1, length(x)) creates at most one instance: a toggle.
 			for _, a := range e.Args {
