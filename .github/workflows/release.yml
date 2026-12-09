@@ -1,0 +1,262 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  # Recovery only: run from an existing release tag
+  # (`gh workflow run release.yml --ref vX.Y.Z`) to rebuild and attach its files.
+  # It never creates a tag or a release.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Default-branch runs share one queue. Tag runs (handoff and recovery) get
+  # their own group, so a later push cannot replace a pending tag run.
+  group: ${{ github.ref_type == 'tag' && format('release-{0}', github.ref_name) || 'release' }}
+  cancel-in-progress: false
+
+env:
+  # Workflow files whose checks the release PR needs. Each must accept
+  # workflow_dispatch unless it only runs on pull_request (see below).
+  REQUIRED_WORKFLOWS: ci.yml codeql.yml
+  # Identity that opens and merges the release PR: app, pat, or github-token
+  # (see "Checks on the Release PR"). With app or pat, a missing credential
+  # fails the run instead of silently releasing as GITHUB_TOKEN.
+  RELEASE_IDENTITY: app
+
+jobs:
+  release-please:
+    name: Version and changelog
+    if: >-
+      github.event_name == 'push' &&
+      github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Holds RELEASE_APP_PRIVATE_KEY or RELEASE_PLEASE_TOKEN; its branch policy
+    # releases them only to default-branch runs. No reviewers.
+    environment: main
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write         # release labels
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      # Default identity: a GitHub App (see "Checks on the Release PR").
+      - id: app-token
+        if: env.RELEASE_IDENTITY == 'app'
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+      # Exactly the declared credential is available: the token chains below
+      # then always resolve to it, and GITHUB_TOKEN is used only when declared.
+      - name: Require the release identity
+        env:
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          PAT: ${{ secrets.RELEASE_PLEASE_TOKEN }}
+        run: |
+          case "$RELEASE_IDENTITY" in
+            app)
+              if [ -z "$APP_TOKEN" ]; then
+                echo "::error::release App not configured: set repository variable RELEASE_APP_CLIENT_ID and secret RELEASE_APP_PRIVATE_KEY in environment main"
+                exit 1
+              fi ;;
+            pat)
+              if [ -z "$PAT" ]; then
+                echo "::error::RELEASE_PLEASE_TOKEN not configured: store it as a secret in environment main"
+                exit 1
+              fi ;;
+            github-token)
+              if [ -n "$PAT" ]; then
+                echo "::error::RELEASE_PLEASE_TOKEN is set; declare RELEASE_IDENTITY pat or delete the secret"
+                exit 1
+              fi ;;
+            *)
+              echo "::error::RELEASE_IDENTITY must be app, pat, or github-token"
+              exit 1 ;;
+          esac
+      - id: release
+        uses: googleapis/release-please-action@v5
+        with:
+          token: ${{ steps.app-token.outputs.token || secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+      # Runs even when this push also created a release: one invocation can
+      # release and open the next release PR.
+      - name: Find the release PR and bring it up to date
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Same identity that opened the PR, so a branch update keeps PR events.
+          PR_TOKEN: ${{ steps.app-token.outputs.token || secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          CREATED_PR: ${{ steps.release.outputs.pr }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          repo=$GITHUB_REPOSITORY
+          # Prefer the PR Release Please just reported; otherwise find the one
+          # open release PR from this repository into the default branch.
+          number=$(jq -r 'select(type == "object") | .number // empty' <<< "${CREATED_PR:-null}" 2>/dev/null || true)
+          if [ -z "$number" ]; then
+            number=$(gh pr list --repo "$repo" --state open --base "$BASE" --label "autorelease: pending" \
+              --json number,headRefName,isCrossRepository \
+              --jq '[.[] | select(.isCrossRepository | not) | select(.headRefName | startswith("release-please--"))] | .[0].number // empty')
+          fi
+          [ -z "$number" ] && { echo "No open release PR"; exit 0; }
+          branch=$(gh api "repos/$repo/pulls/$number" --jq .head.ref)
+          # A push with nothing releasable leaves the PR on an older base.
+          if [ "$(gh api "repos/$repo/compare/$branch...$GITHUB_SHA" --jq .ahead_by)" != "0" ]; then
+            GH_TOKEN=$PR_TOKEN gh api -X PUT "repos/$repo/pulls/$number/update-branch" --silent
+            sleep 15
+          fi
+          { echo "number=$number"; echo "branch=$branch"; } >> "$GITHUB_OUTPUT"
+      # Opt-in: the release PR merges itself once its required checks pass.
+      # Needs the App or PAT: a merge made with GITHUB_TOKEN would not start
+      # this workflow, so nothing would build the release.
+      - name: Arm auto-merge on the release PR
+        if: >-
+          steps.pr.outputs.number != '' && vars.RELEASE_AUTO_MERGE == 'true' &&
+          env.RELEASE_IDENTITY != 'github-token'
+        # Optional: a failure here must not fail the job that gates this run's release.
+        continue-on-error: true
+        env:
+          BOT_TOKEN: ${{ steps.app-token.outputs.token || secrets.RELEASE_PLEASE_TOKEN }}
+          NUMBER: ${{ steps.pr.outputs.number }}
+        run: |
+          export GH_TOKEN=$BOT_TOKEN
+          # Use a linear merge method the repository allows.
+          method=$(gh api "repos/$GITHUB_REPOSITORY" --jq 'if .allow_squash_merge then "--squash" elif .allow_rebase_merge then "--rebase" else "" end')
+          [ -z "$method" ] && { echo "::warning::Neither squash nor rebase merging is enabled"; exit 0; }
+          gh pr merge "$NUMBER" --repo "$GITHUB_REPOSITORY" --auto "$method"
+
+  build:
+    name: Build and verify
+    needs: release-please
+    if: >-
+      always() &&
+      ((needs.release-please.result == 'success' &&
+        needs.release-please.outputs.release_created == 'true') ||
+       (github.event_name == 'workflow_dispatch' && github.ref_type == 'tag'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: write        # hand off to a run from the tag
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      sha: ${{ steps.tag.outputs.sha }}
+      version: ${{ steps.tag.outputs.version }}
+      deferred: ${{ steps.tag.outputs.deferred }}
+    steps:
+      - name: Resolve the release tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CREATED: ${{ needs.release-please.outputs.tag_name }}
+        run: |
+          tag="${CREATED:-$GITHUB_REF_NAME}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "Not a release tag: $tag"; exit 1; }
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha)
+          {
+            echo "tag=$tag"; echo "sha=$sha"; echo "version=${tag#v}"
+          } >> "$GITHUB_OUTPUT"
+          # Provenance names this run's commit. If the tag points elsewhere
+          # (another push landed first), rerun from the tag instead.
+          if [ "$sha" != "$GITHUB_SHA" ]; then
+            gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$tag"
+            echo "deferred=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.tag.outputs.deferred != 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.tag.outputs.sha }}
+          persist-credentials: false
+      - if: steps.tag.outputs.deferred != 'true'
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build release archives
+        if: steps.tag.outputs.deferred != 'true'
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: make dist VERSION="$VERSION"
+      - if: steps.tag.outputs.deferred != 'true'
+        uses: terraform-linters/setup-tflint@v6
+        with:
+          tflint_version: v0.66.0
+      # Install the archive the way `tflint --init` would and check that TFLint
+      # loads it and reports the tagged version.
+      - name: Smoke test the linux/amd64 archive
+        if: steps.tag.outputs.deferred != 'true'
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          (cd release-files && sha256sum --check checksums.txt)
+          plugins="$RUNNER_TEMP/plugins"
+          mkdir -p "$plugins"
+          unzip -q release-files/tflint-ruleset-best-practices_linux_amd64.zip -d "$plugins"
+          printf 'plugin "best-practices" {\n  enabled = true\n}\n' > "$RUNNER_TEMP/.tflint.hcl"
+          out=$(TFLINT_PLUGIN_DIR="$plugins" tflint --config "$RUNNER_TEMP/.tflint.hcl" --version)
+          echo "$out"
+          grep -F "ruleset.best-practices ($VERSION)" <<< "$out"
+      - if: steps.tag.outputs.deferred != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-files
+          path: release-files/
+          if-no-files-found: error
+
+  github-release:
+    name: Attest, attach, and publish the release
+    needs: build
+    if: always() && needs.build.result == 'success' && needs.build.outputs.deferred != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: The release must exist (drafts are visible only with write access)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-files
+          path: release-files/
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: release-files/*
+      - name: Attach files, keeping any already attached
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          assets=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets')
+          for f in release-files/*; do
+            name=$(basename "$f")
+            have=$(jq -r --arg n "$name" '.[] | select(.name == $n) | .digest // empty' <<< "$assets")
+            want="sha256:$(sha256sum "$f" | cut -d' ' -f1)"
+            if [ -z "$have" ]; then
+              gh release upload "$TAG" "$f" --repo "$GITHUB_REPOSITORY"
+            elif [ "$have" != "$want" ]; then
+              echo "::error::$name differs from the attached asset; ship a new patch release"; exit 1
+            fi
+          done
+      - name: Publish the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          pre=false; [[ "$TAG" == *-* ]] && pre=true   # v1.2.3-rc.1 is a prerelease
+          if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true ]; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease="$pre" --draft=false
+          fi

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Runs real TFLint with the freshly built plugin over examples/ and compares the
+# findings with examples/expected.txt (kept honest by TestExamples).
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+plugin_dir="$root/dist/plugins"
+mkdir -p "$plugin_dir"
+go build -o "$plugin_dir/tflint-ruleset-best-practices$(go env GOEXE)" "$root"
+
+cd "$root/examples"
+actual=$(mktemp)
+trap 'rm -f "$actual"' EXIT
+for dir in live/prod modules/queue; do
+  out=$(TFLINT_PLUGIN_DIR="$plugin_dir" tflint --chdir="$dir" --config="$PWD/.tflint.hcl" --format=json --force)
+  if [ "$(jq '.errors | length' <<<"$out")" != "0" ]; then
+    jq . <<<"$out" >&2
+    exit 1
+  fi
+  jq -r --arg d "$dir" '.issues[] |
+    (.range.filename | sub("^\\./"; "") | if startswith($d + "/") then . else $d + "/" + . end)
+    + ":" + (.range.start.line | tostring) + " " + .rule.name' <<<"$out" >>"$actual"
+done
+LC_ALL=C sort -o "$actual" "$actual"
+if ! diff -u <(LC_ALL=C sort expected.txt) "$actual"; then
+  echo "TFLint findings differ from examples/expected.txt" >&2
+  exit 1
+fi
+echo "e2e: $(wc -l <"$actual") findings match examples/expected.txt"

@@ -1,0 +1,626 @@
+package rules
+
+import (
+	"fmt"
+	"os"
+	"reflect"
+	"sort"
+	"testing"
+
+	"github.com/terraform-linters/tflint-plugin-sdk/helper"
+	"github.com/terraform-linters/tflint-plugin-sdk/tflint"
+)
+
+const sharedOK = `
+variable "create" {
+  description = "Controls whether resources are created"
+  type        = bool
+  default     = true
+  nullable    = false
+}
+
+variable "create_policy" {
+  description = "Controls whether the policy is created"
+  type        = bool
+  default     = true
+  nullable    = false
+}
+
+locals {
+  create = var.create
+}
+
+data "aws_partition" "current" {
+  count = local.create ? 1 : 0
+}
+
+resource "aws_iam_role" "this" {
+  count = local.create ? 1 : 0
+
+  name = "x-${data.aws_partition.current[0].partition}"
+}
+
+resource "aws_iam_role_policy" "this" {
+  count = local.create && var.create_policy ? 1 : 0
+
+  role = aws_iam_role.this[0].id
+}
+
+module "label" {
+  source  = "example/label/null"
+  version = "1.0.0"
+
+  for_each = local.create ? toset(["a"]) : toset([])
+}
+
+module "part" {
+  source = "./modules/part"
+
+  create = local.create && var.create_policy
+}
+`
+
+// sharedOKLines is the number of lines in sharedOK, so tests can name lines after it.
+const sharedOKLines = 47
+
+// run checks src with every rule and returns "rule:line" for each issue.
+func run(t *testing.T, src string, shared bool) []string {
+	t.Helper()
+	if shared {
+		sharedPatterns = []string{"."}
+	} else {
+		sharedPatterns = nil
+	}
+	t.Cleanup(func() { sharedPatterns = nil })
+	var out []string
+	for _, rule := range All() {
+		runner := helper.TestRunner(t, map[string]string{"main.tf": src})
+		if err := rule.Check(runner); err != nil {
+			t.Fatalf("%s: %s", rule.Name(), err)
+		}
+		for _, issue := range runner.Issues {
+			out = append(out, fmt.Sprintf("%s:%d", issue.Rule.Name(), issue.Range.Start.Line))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func withReadme(t *testing.T, text string) {
+	t.Helper()
+	readFile = func(string) ([]byte, error) {
+		if text == "" {
+			return nil, os.ErrNotExist
+		}
+		return []byte(text), nil
+	}
+	t.Cleanup(func() { readFile = os.ReadFile })
+}
+
+const readme = "# M\n\n<!-- BEGIN_TF_DOCS -->\n<!-- END_TF_DOCS -->\n"
+
+func expect(t *testing.T, got []string, want ...string) {
+	t.Helper()
+	if want == nil {
+		want = []string{}
+	}
+	if got == nil {
+		got = []string{}
+	}
+	sort.Strings(want)
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("issues:\n got  %v\n want %v", got, want)
+	}
+}
+
+func TestSharedLineCount(t *testing.T) {
+	lines := 0
+	for _, c := range sharedOK {
+		if c == '\n' {
+			lines++
+		}
+	}
+	if lines != sharedOKLines {
+		t.Fatalf("sharedOK has %d lines; update sharedOKLines", lines)
+	}
+}
+
+// ---------------------------------------------------------------- depends_on
+
+func TestRedundantDirectReference(t *testing.T) {
+	expect(t, run(t, `
+resource "aws_iam_role" "lambda" {
+  name = "r"
+}
+
+resource "aws_lambda_function" "this" {
+  role = aws_iam_role.lambda.arn
+
+  # Role must exist first.
+  depends_on = [aws_iam_role.lambda]
+}
+`, false), "depends_on_redundant:10")
+}
+
+func TestRedundantThroughLocalAndChain(t *testing.T) {
+	expect(t, run(t, `
+resource "aws_s3_bucket" "logs" {}
+
+resource "aws_s3_bucket_policy" "logs" {
+  bucket = aws_s3_bucket.logs.id
+}
+
+locals {
+  policy_id = aws_s3_bucket_policy.logs.id
+}
+
+resource "terraform_data" "after" {
+  input = local.policy_id
+  # Bucket must exist.
+  depends_on = [aws_s3_bucket.logs]
+}
+`, false), "depends_on_redundant:15")
+}
+
+func TestNeededDependsOnWithComment(t *testing.T) {
+	expect(t, run(t, `
+resource "aws_iam_role_policy" "this" {
+  role = "r"
+}
+
+resource "aws_lambda_function" "this" {
+  role = "r"
+
+  # The function assumes the role at create time, so the inline policy must exist first.
+  depends_on = [aws_iam_role_policy.this]
+}
+`, false))
+}
+
+func TestUnexplainedDependsOn(t *testing.T) {
+	expect(t, run(t, `
+resource "aws_iam_role_policy" "this" {}
+
+resource "aws_lambda_function" "this" {
+  depends_on = [aws_iam_role_policy.this]
+  # About the timeout below.
+  timeout = 3
+}
+`, false), "depends_on_undocumented:5")
+}
+
+func TestModuleOutputDoesNotMakeModuleDependsOnRedundant(t *testing.T) {
+	expect(t, run(t, `
+module "network" {
+  source = "./network"
+}
+
+module "cluster" {
+  source    = "./cluster"
+  subnet_id = module.network.subnet_id
+  # Needs the whole network, including routes, not only the subnet output.
+  depends_on = [module.network]
+}
+`, false), "depends_on_module:10")
+}
+
+func TestStringLiteralIsNotAReference(t *testing.T) {
+	expect(t, run(t, `
+resource "aws_iam_role" "this" {}
+
+resource "aws_lambda_function" "this" {
+  description = "uses aws_iam_role.this"
+  # Role first.
+  depends_on = [aws_iam_role.this]
+}
+`, false))
+}
+
+func TestInterpolationAndHeredocCount(t *testing.T) {
+	expect(t, run(t, `
+resource "aws_iam_role" "this" {}
+
+resource "aws_iam_policy" "this" {
+  policy = <<-EOT
+    {"Resource": "${aws_iam_role.this.arn}", "x": "}"}
+  EOT
+  # Role first.
+  depends_on = [aws_iam_role.this]
+}
+`, false), "depends_on_redundant:9")
+}
+
+func TestForAndDynamicNamesAreNotReferences(t *testing.T) {
+	expect(t, run(t, `
+resource "terraform_data" "a" {}
+
+locals {
+  marker = terraform_data.a.id
+}
+
+resource "aws_security_group" "this" {
+  tags = { for local in var.items : local.marker => 1 }
+
+  dynamic "terraform_data" {
+    for_each = var.rules
+    content {
+      from_port = terraform_data.a
+    }
+  }
+
+  # Must wait for the marker.
+  depends_on = [terraform_data.a]
+}
+`, false))
+}
+
+// ---------------------------------------------------------------- names and count
+
+func TestTypeInName(t *testing.T) {
+	expect(t, run(t, `
+resource "aws_s3_bucket" "logs_bucket" {}
+resource "aws_route_table" "public" {}
+data "aws_iam_policy_document" "assume_role" {}
+data "aws_iam_policy_document" "policies" {}
+module "vpc_module" {
+  source = "./vpc"
+}
+variable "environment_variables" {
+  type = map(string)
+}
+variable "name_var" {
+  type = string
+}
+output "id_output" {
+  value = 1
+}
+`, false),
+		"name_repeats_type:2", "name_repeats_type:5", "name_repeats_type:6",
+		"name_repeats_type:12", "name_repeats_type:15")
+}
+
+func TestCountOverCollection(t *testing.T) {
+	expect(t, run(t, `
+variable "names" {
+  type = list(string)
+}
+
+locals {
+  count = length(var.names)
+}
+
+resource "aws_s3_bucket" "this" {
+  count  = length(var.names)
+  bucket = var.names[count.index]
+}
+`, false), "count_from_length:11")
+}
+
+// ---------------------------------------------------------------- shared modules
+
+func TestSharedModulePasses(t *testing.T) {
+	withReadme(t, readme)
+	expect(t, run(t, sharedOK, true))
+}
+
+func TestRootConfigSkipsSharedRules(t *testing.T) {
+	withReadme(t, "")
+	expect(t, run(t, "provider \"aws\" {}\nresource \"aws_s3_bucket\" \"this\" {}\n", false))
+}
+
+func TestSharedModuleFailures(t *testing.T) {
+	withReadme(t, readme)
+	expect(t, run(t, `
+variable "create" {
+  type    = string
+  default = "yes"
+}
+
+variable "create_extra" {
+  type    = bool
+  default = false
+}
+
+variable "create_mode" {
+  type = string
+}
+
+provider "aws" {
+  region = "us-east-1"
+}
+
+terraform {
+  backend "s3" {}
+}
+
+resource "aws_s3_bucket" "this" {}
+
+resource "aws_s3_object" "this" {
+  count = var.create ? 1 : 0
+}
+`, true),
+		"shared_module_create_variable:2", "shared_module_create_flag:7", "shared_module_create_flag:12",
+		"shared_module_provider:16", "shared_module_backend:21", "shared_module_create_gate:24")
+}
+
+func TestMissingCreateVariableAndReadme(t *testing.T) {
+	withReadme(t, "")
+	expect(t, run(t, "resource \"aws_s3_bucket\" \"this\" {}\n", true),
+		"shared_module_create_variable:1", "shared_module_create_gate:1", "shared_module_readme:1")
+}
+
+func TestCreateMustBeNonNullable(t *testing.T) {
+	withReadme(t, readme)
+	src := `
+variable "create" {
+  type    = bool
+  default = true
+}
+resource "aws_s3_bucket" "this" {
+  count = var.create ? 1 : 0
+}
+`
+	expect(t, run(t, src, true), "shared_module_create_variable:2")
+}
+
+func TestGateMustDisableWhenCreateFalse(t *testing.T) {
+	withReadme(t, readme)
+	n := sharedOKLines
+	expect(t, run(t, sharedOK+`
+variable "create_extra" {
+  type    = bool
+  default = false
+}
+
+locals {
+  create_extra = local.create && var.create_extra
+}
+
+resource "aws_s3_bucket" "either" {
+  count = var.create || var.create_extra ? 1 : 0
+}
+
+resource "aws_s3_bucket" "negated" {
+  count = !var.create ? 1 : 0
+}
+
+resource "aws_s3_bucket" "via_local" {
+  count = (local.create_extra) ? 1 : 0
+}
+
+resource "aws_s3_bucket" "wrong_branch" {
+  for_each = local.create ? {} : var.names
+}
+
+resource "aws_s3_bucket" "nested" {
+  for_each = local.create ? (var.create_extra ? var.names : {}) : {}
+}
+
+module "child" {
+  source = "./child"
+  create = var.create ? true : null
+}
+
+resource "aws_s3_bucket" "extra" {
+  count = 1
+
+  lifecycle {
+    precondition {
+      condition     = var.create
+      error_message = "x"
+    }
+  }
+}
+`, true),
+		fmt.Sprintf("shared_module_create_gate:%d", n+11), fmt.Sprintf("shared_module_create_gate:%d", n+15),
+		fmt.Sprintf("shared_module_create_gate:%d", n+23), fmt.Sprintf("shared_module_create_gate:%d", n+31),
+		fmt.Sprintf("shared_module_create_gate:%d", n+36))
+}
+
+func TestOptionalFlagMustControlExistence(t *testing.T) {
+	withReadme(t, readme)
+	expect(t, run(t, sharedOK+`
+variable "create_extra" {
+  type    = bool
+  default = false
+}
+
+resource "aws_s3_bucket" "extra" {
+  for_each = var.create ? { extra = var.create_extra } : {}
+}
+`, true), fmt.Sprintf("shared_module_create_flag:%d", sharedOKLines+2))
+}
+
+func TestSecondaryResourceNeedsItsOwnToggle(t *testing.T) {
+	withReadme(t, readme)
+	expect(t, run(t, sharedOK+`
+resource "aws_sqs_queue" "this" {
+  count = local.create ? 1 : 0
+}
+
+resource "aws_sqs_queue" "dead_letter" {
+  count = local.create ? 1 : 0
+}
+`, true), fmt.Sprintf("shared_module_secondary_toggle:%d", sharedOKLines+6))
+}
+
+func TestSharedPatternMatching(t *testing.T) {
+	sharedPatterns = []string{"modules/*"}
+	t.Cleanup(func() { sharedPatterns = nil })
+	runner := helper.TestRunner(t, map[string]string{"main.tf": ""})
+	ok, err := matchesAny(runner, sharedPatterns)
+	if err != nil || ok {
+		t.Fatalf("root folder must not match modules/*: %v %v", ok, err)
+	}
+}
+
+func TestRuleNamesAndLinks(t *testing.T) {
+	seen := map[string]bool{}
+	for _, r := range All() {
+		if seen[r.Name()] {
+			t.Errorf("duplicate rule %s", r.Name())
+		}
+		seen[r.Name()] = true
+		if r.Severity() != tflint.ERROR || !r.Enabled() {
+			t.Errorf("%s must be an enabled error", r.Name())
+		}
+		if _, err := os.Stat("../docs/rules/" + r.Name() + ".md"); err != nil {
+			t.Errorf("%s has no docs page: %v", r.Name(), err)
+		}
+	}
+}
+
+// ---------------------------------------------------------------- hardcoded values
+
+func TestHardcodedARN(t *testing.T) {
+	expect(t, run(t, `
+data "aws_partition" "current" {}
+data "aws_caller_identity" "current" {}
+
+resource "aws_iam_role_policy_attachment" "logs" {
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+}
+
+resource "aws_iam_role_policy_attachment" "ok" {
+  policy_arn = "arn:${data.aws_partition.current.partition}:iam::aws:policy/ReadOnlyAccess"
+}
+
+locals {
+  role = "arn:${data.aws_partition.current.partition}:iam::123456789012:role/x"
+  both = "arn:aws-cn:iam::123456789012:role/${var.name}"
+  ok   = "arn:${data.aws_partition.current.partition}:iam::${data.aws_caller_identity.current.account_id}:role/x"
+  text = "not an arn: aws"
+}
+
+variable "trusted" {
+  type    = list(string)
+  default = ["arn:aws:iam::210987654321:root"]
+
+  validation {
+    condition     = alltrue([for a in var.trusted : can(regex("^arn:aws:", a))])
+    error_message = "Must be an ARN like arn:aws:iam::123456789012:root."
+  }
+}
+
+resource "aws_s3_bucket_policy" "this" {
+  policy = <<-EOT
+    {"Resource": "arn:aws:s3:::${var.bucket}/*"}
+  EOT
+}
+`, false), "hardcoded_arn:6", "hardcoded_arn:14", "hardcoded_arn:15", "hardcoded_arn:22", "hardcoded_arn:31")
+}
+
+func TestHardcodedAMI(t *testing.T) {
+	expect(t, run(t, `
+resource "aws_instance" "web" {
+  ami = "ami-0abcdef1234567890"
+}
+
+resource "aws_instance" "old" {
+  ami = "ami-12345678"
+}
+
+resource "aws_instance" "ok" {
+  ami  = data.aws_ami.al2023.id
+  tags = { Note = "ami-0abcdef1234567890 is old" }
+}
+`, false), "hardcoded_ami_id:3", "hardcoded_ami_id:7")
+}
+
+// ---------------------------------------------------------------- state and secrets
+
+func TestRemoteStateDataSource(t *testing.T) {
+	expect(t, run(t, `
+data "terraform_remote_state" "network" {
+  backend = "s3"
+}
+`, false), "remote_state_data_source:2")
+}
+
+func TestSensitiveVariableDefault(t *testing.T) {
+	expect(t, run(t, `
+variable "password" {
+  type      = string
+  sensitive = true
+  default   = "hunter2"
+}
+
+variable "token" {
+  type      = string
+  sensitive = true
+  default   = null
+}
+
+variable "name" {
+  type    = string
+  default = "x"
+}
+`, false), "sensitive_variable_default:5")
+}
+
+// ---------------------------------------------------------------- versions and roots
+
+func TestSharedModuleVersionFloor(t *testing.T) {
+	withReadme(t, readme)
+	expect(t, run(t, sharedOK+`
+terraform {
+  required_version = "~> 1.9"
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = ">= 5.0, < 7.0"
+    }
+    random = {
+      source  = "hashicorp/random"
+      version = ">= 3.6"
+    }
+    null = {
+      source = "hashicorp/null"
+    }
+  }
+}
+`, true), fmt.Sprintf("shared_module_version_floor:%d", sharedOKLines+3),
+		fmt.Sprintf("shared_module_version_floor:%d", sharedOKLines+8))
+}
+
+func runRoot(t *testing.T, src string) []string {
+	t.Helper()
+	rootPatterns = []string{"."}
+	t.Cleanup(func() { rootPatterns = nil })
+	return run(t, src, false)
+}
+
+func TestRootModuleBackend(t *testing.T) {
+	expect(t, runRoot(t, `
+resource "terraform_data" "this" {}
+`), "root_module_backend:2")
+	expect(t, runRoot(t, `
+terraform {
+  backend "local" {}
+}
+`), "root_module_backend:3")
+	expect(t, runRoot(t, `
+terraform {
+  backend "s3" {}
+}
+`))
+	expect(t, runRoot(t, `
+terraform {
+  cloud {}
+}
+`))
+	// Not a root configuration: the rule does not run.
+	rootPatterns = nil
+	expect(t, run(t, `
+resource "terraform_data" "this" {}
+`, false))
+}
+
+func TestDocLinkUsesVersionTag(t *testing.T) {
+	rs := NewRuleSet("1.2.3")
+	if got := rs.Rules[0].Link(); got != "https://github.com/mikejhill/tflint-ruleset-best-practices/blob/v1.2.3/docs/rules/depends_on_redundant.md" {
+		t.Errorf("link: %s", got)
+	}
+	NewRuleSet("0.0.0")
+}

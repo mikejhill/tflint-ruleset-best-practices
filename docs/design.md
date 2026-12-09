@@ -1,0 +1,53 @@
+# Design
+
+## Purpose
+
+Terraform's own tools check syntax, formatting, and types. Security scanners check resource settings. Neither checks **design**: whether a module composes cleanly, whether `depends_on` is needed, whether a library can be switched off, or whether a root configuration keeps its state safe. This ruleset encodes those practices as deterministic checks, so people and agents get the same answer every time, before `plan`, without credentials.
+
+## Principles
+
+1. **Prefer false negatives to false positives.** When Terraform's semantics for a construct are uncertain, a rule assumes the code is fine. A linter that cries wolf gets disabled; one that is sometimes silent still prevents most mistakes.
+2. **Static and local.** Rules read HCL source only. No provider schemas, state, plan, network, or credentials.
+3. **Actionable messages.** Every finding names the object, the reason, and the fix, so it is useful without opening the docs. Every rule has a docs page with an example, the reason, and the fix.
+4. **Strict by default.** Every rule is enabled at severity `error`. Teams opt out per rule or per finding (`tflint-ignore`), never by default.
+5. **Composition over inheritance.** Shared modules are small, switchable building blocks that take dependencies as inputs and never configure providers or state. Root configurations compose them and own versions, providers, and state.
+6. **Complement, don't duplicate.** Checks already in `tflint-ruleset-terraform` (naming convention, documented variables, pinned module sources, required versions) or in provider rulesets stay there.
+
+## Module scopes
+
+TFLint runs each module from its own folder, so the plugin knows which folder it is checking. The `shared_modules` and `root_modules` globs classify folders; unmatched folders get only the rules that apply everywhere.
+
+| Scope | Owns | Must not |
+| --- | --- | --- |
+| Shared module | Resources behind `create` / `create_*` switches; inputs and outputs | Configure providers or backends; pin versions |
+| Root configuration | Backend, provider configuration, exact versions, lock file | Keep state locally |
+
+## Dependency model
+
+The `depends_on_*` rules build a static graph per module:
+
+| Node | Outgoing edges |
+| --- | --- |
+| `resource`, `data`, `ephemeral` | References in arguments, nested blocks, and `dynamic` blocks (iterator names excluded), plus `depends_on` |
+| `module` call | References in inputs, `count`, and `for_each`, plus `depends_on` |
+| `local` | References in its expression |
+| `var.*`, module outputs, anything outside the module | None (leaf) |
+
+- A reference to `module.x.out` waits only for that output, so it never makes `depends_on = [module.x]` redundant.
+- `lifecycle`, `provisioner`, `connection`, `provider`, and `providers` add no edges. Their dependency semantics vary, and leaving them out can only hide a finding.
+- Removing every entry `depends_on_redundant` reports, all at once, keeps the same ordering: in an acyclic graph an edge implied by another path can be dropped without changing reachability.
+
+## Create switches
+
+A shared module's `create_gate` check proves, syntactically, that each gate expression is empty when `var.create` is false. It follows parentheses, `&&`, `||`, conditionals whose false branch is empty (`0`, `false`, `{}`, `[]`, `toset([])`, `tomap({})`, `tolist([])`), and locals. Anything it cannot prove is reported, which pushes gates into a small set of readable forms.
+
+## Roadmap
+
+Candidates, each to be added only when it can meet principle 1:
+
+- Resource renames without a `moved` block (needs git history or state).
+- Provider-configuration edges in the dependency graph, to find more redundant `depends_on`.
+- `validation` blocks for inputs with constrained values.
+- Variables and outputs that carry secrets without `sensitive` or `ephemeral`.
+- Hardcoded regions and availability zones.
+- Equivalent hardcoded-identifier rules for Azure subscription IDs and Google project IDs.

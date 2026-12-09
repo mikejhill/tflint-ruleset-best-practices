@@ -1,0 +1,7 @@
+/dist/
+/release-files/
+/tflint-ruleset-best-practices
+*.exe
+coverage.out
+.terraform/
+.tflint.d/

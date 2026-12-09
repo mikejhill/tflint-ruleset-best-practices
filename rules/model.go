@@ -1,0 +1,377 @@
+package rules
+
+import (
+	"sort"
+
+	hcl "github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/terraform-linters/tflint-plugin-sdk/tflint"
+)
+
+// Block is one top-level block of the module, in native syntax.
+type Block struct {
+	Type   string
+	Labels []string
+	Body   *hclsyntax.Body
+	Def    hcl.Range
+	File   string
+}
+
+// Attr returns a top-level attribute of the block, or nil.
+func (b *Block) Attr(name string) *hclsyntax.Attribute {
+	return b.Body.Attributes[name]
+}
+
+// Module is the parsed content of the module under inspection.
+type Module struct {
+	Blocks []*Block
+	// nodes maps a dependency address (aws_s3_bucket.this, data.x.y, module.m, local.l,
+	// variable.v, output.o) to the block or local attribute that declares it.
+	nodes map[string]bool
+	// edges maps an address to the addresses its expressions reference.
+	edges map[string]map[string]bool
+	// locals maps local.<name> to its expression.
+	locals map[string]hclsyntax.Expression
+	// comments maps file name to the set of line numbers that hold a comment.
+	comments map[string]map[int]bool
+}
+
+// gatedKinds are the block types whose count or for_each a shared module must gate.
+var gatedKinds = map[string]bool{"resource": true, "data": true, "module": true, "ephemeral": true}
+
+// LoadModule reads every native-syntax file of the module. JSON files are skipped.
+func LoadModule(runner tflint.Runner) (*Module, error) {
+	files, err := runner.GetFiles()
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	m := &Module{
+		nodes:    map[string]bool{},
+		edges:    map[string]map[string]bool{},
+		locals:   map[string]hclsyntax.Expression{},
+		comments: map[string]map[int]bool{},
+	}
+	for _, name := range names {
+		file := files[name]
+		body, ok := file.Body.(*hclsyntax.Body)
+		if !ok {
+			continue
+		}
+		m.comments[name] = commentLines(file.Bytes, name)
+		for _, b := range body.Blocks {
+			m.Blocks = append(m.Blocks, &Block{Type: b.Type, Labels: b.Labels, Body: b.Body, Def: b.DefRange(), File: name})
+		}
+	}
+	m.build()
+	return m, nil
+}
+
+func commentLines(src []byte, filename string) map[int]bool {
+	lines := map[int]bool{}
+	tokens, _ := hclsyntax.LexConfig(src, filename, hcl.InitialPos)
+	for _, t := range tokens {
+		if t.Type != hclsyntax.TokenComment {
+			continue
+		}
+		for l := t.Range.Start.Line; l <= t.Range.End.Line; l++ {
+			// A line comment's range ends at the start of the next line.
+			if l == t.Range.End.Line && t.Range.End.Column == 1 && l > t.Range.Start.Line {
+				continue
+			}
+			lines[l] = true
+		}
+	}
+	return lines
+}
+
+// Address returns the dependency address a block declares, or "".
+func (b *Block) Address() string {
+	switch {
+	case b.Type == "resource" && len(b.Labels) == 2:
+		return b.Labels[0] + "." + b.Labels[1]
+	case (b.Type == "data" || b.Type == "ephemeral") && len(b.Labels) == 2:
+		return b.Type + "." + b.Labels[0] + "." + b.Labels[1]
+	case (b.Type == "module" || b.Type == "output" || b.Type == "variable") && len(b.Labels) == 1:
+		return b.Type + "." + b.Labels[0]
+	}
+	return ""
+}
+
+func (m *Module) build() {
+	for _, b := range m.Blocks {
+		if b.Type == "locals" {
+			for name, a := range b.Body.Attributes {
+				m.nodes["local."+name] = true
+				m.locals["local."+name] = a.Expr
+			}
+			continue
+		}
+		if addr := b.Address(); addr != "" {
+			m.nodes[addr] = true
+		}
+	}
+	for _, b := range m.Blocks {
+		if b.Type == "locals" {
+			for name, a := range b.Body.Attributes {
+				m.edges["local."+name] = m.known(exprRefs(a.Expr, nil), "local."+name)
+			}
+			continue
+		}
+		if addr := b.Address(); addr != "" {
+			m.edges[addr] = m.known(bodyRefs(b.Body, nil, ""), addr)
+		}
+	}
+}
+
+func (m *Module) known(refs map[string]bool, self string) map[string]bool {
+	out := map[string]bool{}
+	for r := range refs {
+		if m.nodes[r] && r != self {
+			out[r] = true
+		}
+	}
+	return out
+}
+
+// bodyRefs collects references from every expression in a body, skipping the attribute
+// named skip (used to drop depends_on) and names a dynamic block binds.
+func bodyRefs(body *hclsyntax.Body, shadow map[string]bool, skip string) map[string]bool {
+	out := map[string]bool{}
+	for name, a := range body.Attributes {
+		if name == skip {
+			continue
+		}
+		for r := range exprRefs(a.Expr, shadow) {
+			out[r] = true
+		}
+	}
+	for _, nb := range body.Blocks {
+		inner := shadow
+		if nb.Type == "dynamic" && len(nb.Labels) == 1 {
+			iter := nb.Labels[0]
+			if it, ok := nb.Body.Attributes["iterator"]; ok {
+				if trav, diags := hcl.AbsTraversalForExpr(it.Expr); !diags.HasErrors() && len(trav) == 1 {
+					iter = trav.RootName()
+				}
+			}
+			inner = copySet(shadow)
+			inner[iter] = true
+			// for_each of the dynamic block itself is outside the iterator's scope.
+			if fe, ok := nb.Body.Attributes["for_each"]; ok {
+				for r := range exprRefs(fe.Expr, shadow) {
+					out[r] = true
+				}
+			}
+			for name, a := range nb.Body.Attributes {
+				if name == "for_each" || name == "iterator" {
+					continue
+				}
+				for r := range exprRefs(a.Expr, inner) {
+					out[r] = true
+				}
+			}
+			for _, cb := range nb.Body.Blocks {
+				for r := range bodyRefs(cb.Body, inner, "") {
+					out[r] = true
+				}
+			}
+			continue
+		}
+		for r := range bodyRefs(nb.Body, inner, "") {
+			out[r] = true
+		}
+	}
+	return out
+}
+
+// exprRefs returns the dependency addresses an expression references. hclsyntax already
+// drops names bound by for expressions; shadow drops dynamic block iterators.
+func exprRefs(expr hcl.Expression, shadow map[string]bool) map[string]bool {
+	out := map[string]bool{}
+	for _, t := range expr.Variables() {
+		root := t.RootName()
+		if shadow[root] {
+			continue
+		}
+		parts := []string{root}
+		for _, step := range t[1:] {
+			if a, ok := step.(hcl.TraverseAttr); ok {
+				parts = append(parts, a.Name)
+				continue
+			}
+			break
+		}
+		switch root {
+		case "data", "ephemeral":
+			if len(parts) >= 3 {
+				out[root+"."+parts[1]+"."+parts[2]] = true
+			}
+		case "module", "local":
+			if len(parts) >= 2 {
+				out[root+"."+parts[1]] = true
+			}
+		case "var":
+			if len(parts) >= 2 {
+				out["variable."+parts[1]] = true
+			}
+		case "count", "each", "self", "path", "terraform":
+		default:
+			if len(parts) >= 2 {
+				out[root+"."+parts[1]] = true
+			}
+		}
+	}
+	return out
+}
+
+func copySet(s map[string]bool) map[string]bool {
+	out := map[string]bool{}
+	for k := range s {
+		out[k] = true
+	}
+	return out
+}
+
+// HasComment reports whether any line in [from, to] of file holds a comment.
+func (m *Module) HasComment(file string, from, to int) bool {
+	for l := from; l <= to; l++ {
+		if m.comments[file][l] {
+			return true
+		}
+	}
+	return false
+}
+
+// Closure returns the references of expr, expanding locals transitively.
+func (m *Module) Closure(expr hcl.Expression) map[string]bool {
+	out := map[string]bool{}
+	todo := []string{}
+	for r := range exprRefs(expr, nil) {
+		todo = append(todo, r)
+	}
+	for len(todo) > 0 {
+		r := todo[len(todo)-1]
+		todo = todo[:len(todo)-1]
+		if out[r] {
+			continue
+		}
+		out[r] = true
+		if e, ok := m.locals[r]; ok {
+			for rr := range exprRefs(e, nil) {
+				todo = append(todo, rr)
+			}
+		}
+	}
+	return out
+}
+
+// OffWhen reports whether expr is false, zero, or empty whenever var.<switch> is false.
+// It understands parentheses, &&, ||, conditionals with an empty false branch, and locals;
+// anything else counts as not gated.
+func (m *Module) OffWhen(expr hcl.Expression, switchVar string, seen map[string]bool) bool {
+	switch e := expr.(type) {
+	case *hclsyntax.ParenthesesExpr:
+		return m.OffWhen(e.Expression, switchVar, seen)
+	case *hclsyntax.ConditionalExpr:
+		if m.OffWhen(e.Condition, switchVar, seen) && isEmpty(e.FalseResult) {
+			return true
+		}
+		return m.OffWhen(e.TrueResult, switchVar, seen) && m.OffWhen(e.FalseResult, switchVar, seen)
+	case *hclsyntax.BinaryOpExpr:
+		switch e.Op {
+		case hclsyntax.OpLogicalAnd:
+			return m.OffWhen(e.LHS, switchVar, seen) || m.OffWhen(e.RHS, switchVar, seen)
+		case hclsyntax.OpLogicalOr:
+			return m.OffWhen(e.LHS, switchVar, seen) && m.OffWhen(e.RHS, switchVar, seen)
+		}
+	case *hclsyntax.ScopeTraversalExpr:
+		t := e.Traversal
+		if len(t) != 2 {
+			return false
+		}
+		attr, ok := t[1].(hcl.TraverseAttr)
+		if !ok {
+			return false
+		}
+		switch t.RootName() {
+		case "var":
+			return attr.Name == switchVar
+		case "local":
+			key := "local." + attr.Name
+			if seen[key] {
+				return false
+			}
+			if le, ok := m.locals[key]; ok {
+				next := copySet(seen)
+				next[key] = true
+				return m.OffWhen(le, switchVar, next)
+			}
+		}
+	}
+	return false
+}
+
+func isEmpty(expr hcl.Expression) bool {
+	switch e := expr.(type) {
+	case *hclsyntax.ParenthesesExpr:
+		return isEmpty(e.Expression)
+	case *hclsyntax.LiteralValueExpr:
+		v := e.Val
+		if v.IsNull() || !v.IsKnown() {
+			return false
+		}
+		if v.Type().FriendlyName() == "number" {
+			bf := v.AsBigFloat()
+			return bf.Sign() == 0
+		}
+		if v.Type().FriendlyName() == "bool" {
+			return v.False()
+		}
+	case *hclsyntax.ObjectConsExpr:
+		return len(e.Items) == 0
+	case *hclsyntax.TupleConsExpr:
+		return len(e.Exprs) == 0
+	case *hclsyntax.FunctionCallExpr:
+		switch e.Name {
+		case "toset", "tomap", "tolist":
+			return len(e.Args) == 1 && isEmpty(e.Args[0])
+		}
+	}
+	return false
+}
+
+// sortedAttrs returns a body's attributes in source order.
+func sortedAttrs(body *hclsyntax.Body) []*hclsyntax.Attribute {
+	out := make([]*hclsyntax.Attribute, 0, len(body.Attributes))
+	for _, a := range body.Attributes {
+		out = append(out, a)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].SrcRange.Start.Byte < out[j].SrcRange.Start.Byte })
+	return out
+}
+
+// exprSource summarizes a top-level argument: the root name of a plain reference
+// ("bool" for type = bool), "true" or "false" for a bool literal, "?" for anything else,
+// and "" when the argument is absent.
+func exprSource(b *Block, name string) string {
+	a := b.Attr(name)
+	if a == nil {
+		return ""
+	}
+	if t, ok := a.Expr.(*hclsyntax.ScopeTraversalExpr); ok {
+		return t.Traversal.RootName()
+	}
+	if l, ok := a.Expr.(*hclsyntax.LiteralValueExpr); ok && l.Val.Type().FriendlyName() == "bool" && l.Val.IsKnown() && !l.Val.IsNull() {
+		if l.Val.True() {
+			return "true"
+		}
+		return "false"
+	}
+	return "?"
+}

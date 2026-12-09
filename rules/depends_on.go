@@ -1,0 +1,206 @@
+package rules
+
+import (
+	"fmt"
+
+	"github.com/hashicorp/hcl/v2"
+	"github.com/terraform-linters/tflint-plugin-sdk/tflint"
+)
+
+// DependsOnRedundantRule reports depends_on entries whose ordering references already
+// guarantee, directly, through other objects, or by being listed twice.
+type DependsOnRedundantRule struct{ base }
+
+type dependsOnRedundantConfig struct {
+	// Transitive enables detection through chains of references and other depends_on
+	// entries. Defaults to true.
+	Transitive *bool `hclext:"transitive,optional"`
+}
+
+// NewDependsOnRedundantRule returns the rule.
+func NewDependsOnRedundantRule() *DependsOnRedundantRule {
+	return &DependsOnRedundantRule{base{name: "depends_on_redundant", severity: tflint.ERROR}}
+}
+
+// Check runs the rule.
+func (r *DependsOnRedundantRule) Check(runner tflint.Runner) error {
+	cfg := dependsOnRedundantConfig{}
+	if err := runner.DecodeRuleConfig(r.Name(), &cfg); err != nil {
+		return err
+	}
+	transitive := cfg.Transitive == nil || *cfg.Transitive
+
+	g, err := buildGraph(runner)
+	if err != nil {
+		return err
+	}
+	for _, n := range g.sortedNodes() {
+		if n.DependsOn == nil || len(n.DependsOn.Entries) == 0 {
+			continue
+		}
+		entries := n.DependsOn.Entries
+		reasons := make([]string, len(entries))
+		seen := map[string]bool{}
+		for i, e := range entries {
+			if e.Addr == "" {
+				continue
+			}
+			switch {
+			case seen[e.Addr]:
+				reasons[i] = fmt.Sprintf("%q is listed more than once in depends_on", e.Addr)
+			case len(n.Refs[e.Addr]) > 0:
+				ref := n.Refs[e.Addr][0]
+				reasons[i] = fmt.Sprintf("%s already references %s (%s:%d), which implies this dependency",
+					n.Addr, e.Addr, ref.Filename, ref.Start.Line)
+			case transitive:
+				if path := g.pathTo(n, e.Addr); path != nil {
+					reasons[i] = fmt.Sprintf("dependency on %s is already implied via %s -> %s",
+						e.Addr, n.Addr, formatPath(path))
+				}
+			}
+			seen[e.Addr] = true
+		}
+
+		fixes := planRemovals(n.DependsOn, reasons)
+		for i, reason := range reasons {
+			if reason == "" {
+				continue
+			}
+			msg := "Redundant depends_on entry: " + reason
+			if fixes[i] == nil {
+				if err := runner.EmitIssue(r, msg, entries[i].Range); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := runner.EmitIssueWithFix(r, msg, entries[i].Range, fixes[i]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func planRemovals(d *dependsOn, reasons []string) []func(tflint.Fixer) error {
+	entries := d.Entries
+	fixes := make([]func(tflint.Fixer) error, len(entries))
+
+	lastKept := -1
+	for i := range entries {
+		if reasons[i] == "" {
+			lastKept = i
+		}
+	}
+	if lastKept == -1 {
+		for i := range entries {
+			if reasons[i] != "" {
+				attr := d.Attr.AsHCLAttribute()
+				fixes[i] = func(f tflint.Fixer) error { return f.RemoveAttribute(attr) }
+				break
+			}
+		}
+		return fixes
+	}
+
+	for i, e := range entries {
+		if reasons[i] == "" {
+			continue
+		}
+		var rng hcl.Range
+		if i < lastKept {
+			next := entries[i+1].Range
+			rng = hcl.Range{Filename: e.Range.Filename, Start: e.Range.Start, End: next.Start}
+		} else {
+			prev := entries[i-1].Range
+			rng = hcl.Range{Filename: e.Range.Filename, Start: prev.End, End: e.Range.End}
+		}
+		fixes[i] = func(f tflint.Fixer) error { return f.Remove(rng) }
+	}
+	return fixes
+}
+
+// DependsOnDataSourceRule reports depends_on on data sources, which defers their reads to
+// apply time whenever a target has pending changes.
+type DependsOnDataSourceRule struct{ base }
+
+// NewDependsOnDataSourceRule returns the rule.
+func NewDependsOnDataSourceRule() *DependsOnDataSourceRule {
+	return &DependsOnDataSourceRule{base{name: "depends_on_data_source", severity: tflint.ERROR}}
+}
+
+// Check runs the rule.
+func (r *DependsOnDataSourceRule) Check(runner tflint.Runner) error {
+	g, err := buildGraph(runner)
+	if err != nil {
+		return err
+	}
+	for _, n := range g.sortedNodes() {
+		if n.Kind != kindData || n.DependsOn == nil {
+			continue
+		}
+		msg := fmt.Sprintf("%s uses depends_on, which defers its read to apply time whenever a dependency has pending changes; "+
+			"reference the needed attributes instead so values stay known at plan time", n.Addr)
+		if err := runner.EmitIssue(r, msg, n.DependsOn.Attr.NameRange); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// DependsOnModuleRule reports depends_on on module calls, which serializes the whole module.
+type DependsOnModuleRule struct{ base }
+
+// NewDependsOnModuleRule returns the rule.
+func NewDependsOnModuleRule() *DependsOnModuleRule {
+	return &DependsOnModuleRule{base{name: "depends_on_module", severity: tflint.ERROR}}
+}
+
+// Check runs the rule.
+func (r *DependsOnModuleRule) Check(runner tflint.Runner) error {
+	g, err := buildGraph(runner)
+	if err != nil {
+		return err
+	}
+	for _, n := range g.sortedNodes() {
+		if n.Kind != kindModule || n.DependsOn == nil {
+			continue
+		}
+		msg := fmt.Sprintf("%s uses depends_on, which serializes every object in the module behind its targets "+
+			"and defers the module's data sources to apply time; pass the needed outputs as input variables instead", n.Addr)
+		if err := runner.EmitIssue(r, msg, n.DependsOn.Attr.NameRange); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// DependsOnUndocumentedRule requires a comment that names the hidden dependency a
+// depends_on encodes, on the line above the argument or inside it.
+type DependsOnUndocumentedRule struct{ base }
+
+// NewDependsOnUndocumentedRule returns the rule.
+func NewDependsOnUndocumentedRule() *DependsOnUndocumentedRule {
+	return &DependsOnUndocumentedRule{base{name: "depends_on_undocumented", severity: tflint.ERROR}}
+}
+
+// Check runs the rule.
+func (r *DependsOnUndocumentedRule) Check(runner tflint.Runner) error {
+	m, err := LoadModule(runner)
+	if err != nil {
+		return err
+	}
+	for _, b := range m.Blocks {
+		a := b.Attr("depends_on")
+		if a == nil {
+			continue
+		}
+		if m.HasComment(b.File, a.SrcRange.Start.Line-1, a.SrcRange.End.Line) {
+			continue
+		}
+		if err := runner.EmitIssue(r, "add a comment above depends_on naming the hidden dependency it encodes",
+			a.SrcRange); err != nil {
+			return err
+		}
+	}
+	return nil
+}

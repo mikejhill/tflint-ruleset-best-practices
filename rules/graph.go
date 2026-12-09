@@ -1,0 +1,376 @@
+package rules
+
+import (
+	"sort"
+	"strings"
+
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/terraform-linters/tflint-plugin-sdk/tflint"
+)
+
+// Node kinds in the module dependency graph.
+const (
+	kindResource  = "resource"
+	kindData      = "data"
+	kindEphemeral = "ephemeral"
+	kindModule    = "module"
+	kindLocal     = "local"
+)
+
+// node is a referenceable object declared in the module being inspected.
+type node struct {
+	// Addr is the configuration address, e.g. "aws_s3_bucket.logs",
+	// "data.aws_iam_policy_document.x", "module.network", "local.tags".
+	Addr string
+	Kind string
+	// Block is the declaring block. Nil for locals.
+	Block *hclsyntax.Block
+	// Refs maps each implicitly referenced address to the source ranges of the references.
+	Refs map[string][]hcl.Range
+	// DependsOn is the parsed depends_on argument, if present.
+	DependsOn *dependsOn
+}
+
+// dependsOn is a parsed depends_on argument.
+type dependsOn struct {
+	Attr    *hclsyntax.Attribute
+	Entries []dependsOnEntry
+}
+
+// dependsOnEntry is one element of a depends_on list.
+type dependsOnEntry struct {
+	// Addr is the target address, or "" if the element is not a static reference.
+	Addr  string
+	Range hcl.Range
+}
+
+// graph is the static dependency graph of a single Terraform module.
+//
+// Edges are derived only from constructs that Terraform is known to treat as
+// dependencies. When in doubt an edge is omitted: a missing edge can only hide
+// a finding (false negative), never invent one (false positive).
+type graph struct {
+	Nodes map[string]*node
+}
+
+// sortedNodes returns nodes in a stable order so that issues are emitted deterministically.
+func (g *graph) sortedNodes() []*node {
+	out := make([]*node, 0, len(g.Nodes))
+	for _, n := range g.Nodes {
+		out = append(out, n)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		ra, rb := nodeRange(a), nodeRange(b)
+		if ra.Filename != rb.Filename {
+			return ra.Filename < rb.Filename
+		}
+		if ra.Start.Byte != rb.Start.Byte {
+			return ra.Start.Byte < rb.Start.Byte
+		}
+		return a.Addr < b.Addr
+	})
+	return out
+}
+
+func nodeRange(n *node) hcl.Range {
+	if n.Block != nil {
+		return n.Block.DefRange()
+	}
+	return hcl.Range{}
+}
+
+// edges returns the outgoing edges of n: implicit references plus explicit
+// depends_on targets. Explicit depends_on entries targeting skipAddr are
+// omitted (all of them, so a duplicated entry cannot justify itself).
+func (n *node) edges(skipAddr string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for addr := range n.Refs {
+		if !seen[addr] {
+			seen[addr] = true
+			out = append(out, addr)
+		}
+	}
+	if n.DependsOn != nil {
+		for _, e := range n.DependsOn.Entries {
+			if e.Addr == "" || e.Addr == skipAddr || seen[e.Addr] {
+				continue
+			}
+			seen[e.Addr] = true
+			out = append(out, e.Addr)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// pathTo returns the shortest dependency path from `from` to `target`,
+// ignoring from's own explicit depends_on entries for `target`. The returned path starts
+// with the first hop after `from` and ends with `target`. Nil if unreachable.
+func (g *graph) pathTo(from *node, target string) []string {
+	parent := map[string]string{}
+	visited := map[string]bool{from.Addr: true}
+	queue := []string{}
+	for _, e := range from.edges(target) {
+		if visited[e] {
+			continue
+		}
+		visited[e] = true
+		parent[e] = ""
+		queue = append(queue, e)
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur == target {
+			var path []string
+			for p := cur; p != ""; p = parent[p] {
+				path = append([]string{p}, path...)
+			}
+			return path
+		}
+		n, ok := g.Nodes[cur]
+		if !ok {
+			continue // leaf: variable, module output, or object outside this module
+		}
+		for _, e := range n.edges("") {
+			if visited[e] {
+				continue
+			}
+			visited[e] = true
+			parent[e] = cur
+			queue = append(queue, e)
+		}
+	}
+	return nil
+}
+
+// buildGraph parses every native-syntax file of the current module into a graph.
+// JSON configuration files (.tf.json) are skipped.
+func buildGraph(runner tflint.Runner) (*graph, error) {
+	files, err := runner.GetFiles()
+	if err != nil {
+		return nil, err
+	}
+	g := &graph{Nodes: map[string]*node{}}
+
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
+		body, ok := files[name].Body.(*hclsyntax.Body)
+		if !ok {
+			continue
+		}
+		for _, block := range body.Blocks {
+			switch block.Type {
+			case "resource", "data", "ephemeral":
+				if len(block.Labels) != 2 {
+					continue
+				}
+				addr := block.Labels[0] + "." + block.Labels[1]
+				kind := kindResource
+				if block.Type != "resource" {
+					addr = block.Type + "." + addr
+					kind = block.Type
+				}
+				g.Nodes[addr] = newBlockNode(addr, kind, block)
+			case "module":
+				if len(block.Labels) != 1 {
+					continue
+				}
+				addr := "module." + block.Labels[0]
+				g.Nodes[addr] = newBlockNode(addr, kindModule, block)
+			case "locals":
+				for attrName, attr := range block.Body.Attributes {
+					n := &node{Addr: "local." + attrName, Kind: kindLocal, Refs: map[string][]hcl.Range{}}
+					addExprRefs(attr.Expr, n.Refs, nil)
+					g.Nodes[n.Addr] = n
+				}
+			}
+		}
+	}
+	return g, nil
+}
+
+// Top-level arguments and blocks that are excluded from implicit references.
+//
+// provider/providers reference provider configurations, not objects.
+// lifecycle, provisioner and connection are excluded conservatively: their
+// dependency semantics vary by Terraform version, and omitting them can only
+// produce false negatives.
+var (
+	ignoredTopAttrs  = map[string]bool{"depends_on": true, "provider": true, "providers": true, "source": true, "version": true}
+	ignoredTopBlocks = map[string]bool{"lifecycle": true, "provisioner": true, "connection": true}
+)
+
+func newBlockNode(addr, kind string, block *hclsyntax.Block) *node {
+	n := &node{Addr: addr, Kind: kind, Block: block, Refs: map[string][]hcl.Range{}}
+	for name, attr := range block.Body.Attributes {
+		if ignoredTopAttrs[name] {
+			continue
+		}
+		addExprRefs(attr.Expr, n.Refs, nil)
+	}
+	for _, child := range block.Body.Blocks {
+		if ignoredTopBlocks[child.Type] {
+			continue
+		}
+		addBodyRefs(&hclsyntax.Body{Blocks: hclsyntax.Blocks{child}, SrcRange: child.Range()}, n.Refs, nil)
+	}
+	if attr, ok := block.Body.Attributes["depends_on"]; ok {
+		n.DependsOn = parseDependsOn(attr)
+	}
+	return n
+}
+
+// addBodyRefs adds the references of every expression in body. Names a dynamic block
+// binds as its iterator are not references inside its content.
+func addBodyRefs(body *hclsyntax.Body, refs map[string][]hcl.Range, shadow map[string]bool) {
+	for _, attr := range body.Attributes {
+		addExprRefs(attr.Expr, refs, shadow)
+	}
+	for _, child := range body.Blocks {
+		if child.Type != "dynamic" || len(child.Labels) != 1 {
+			addBodyRefs(child.Body, refs, shadow)
+			continue
+		}
+		iter := child.Labels[0]
+		if it, ok := child.Body.Attributes["iterator"]; ok {
+			if trav, diags := hcl.AbsTraversalForExpr(it.Expr); !diags.HasErrors() && len(trav) == 1 {
+				iter = trav.RootName()
+			}
+		}
+		inner := copySet(shadow)
+		inner[iter] = true
+		for name, attr := range child.Body.Attributes {
+			switch name {
+			case "for_each":
+				// Evaluated outside the iterator's scope.
+				addExprRefs(attr.Expr, refs, shadow)
+			case "iterator":
+			default:
+				addExprRefs(attr.Expr, refs, inner)
+			}
+		}
+		for _, cb := range child.Body.Blocks {
+			addBodyRefs(cb.Body, refs, inner)
+		}
+	}
+}
+
+func addExprRefs(expr hclsyntax.Expression, refs map[string][]hcl.Range, shadow map[string]bool) {
+	for _, tr := range expr.Variables() {
+		if shadow[tr.RootName()] {
+			continue
+		}
+		if addr := referenceAddr(tr); addr != "" {
+			refs[addr] = append(refs[addr], tr.SourceRange())
+		}
+	}
+}
+
+func parseDependsOn(attr *hclsyntax.Attribute) *dependsOn {
+	d := &dependsOn{Attr: attr}
+	tuple, ok := attr.Expr.(*hclsyntax.TupleConsExpr)
+	if !ok {
+		return d
+	}
+	for _, elem := range tuple.Exprs {
+		entry := dependsOnEntry{Range: elem.Range()}
+		if st, ok := elem.(*hclsyntax.ScopeTraversalExpr); ok {
+			entry.Addr = dependsOnAddr(st.Traversal)
+		}
+		d.Entries = append(d.Entries, entry)
+	}
+	return d
+}
+
+// attrNames returns the leading attribute-name steps of a relative traversal.
+func attrNames(tr hcl.Traversal) []string {
+	var out []string
+	for _, step := range tr {
+		a, ok := step.(hcl.TraverseAttr)
+		if !ok {
+			break
+		}
+		out = append(out, a.Name)
+	}
+	return out
+}
+
+// referenceAddr maps an expression reference to the graph address it depends on.
+//
+// References to module outputs map to "module.NAME.output.OUTPUT" (or
+// "module.NAME.output.*" for the whole object) rather than "module.NAME":
+// since Terraform 0.13 a reference to a module output only waits for that
+// output's own dependencies, whereas depends_on = [module.NAME] waits for
+// every object in the module.
+func referenceAddr(tr hcl.Traversal) string {
+	if len(tr) == 0 {
+		return ""
+	}
+	root := tr.RootName()
+	names := attrNames(tr[1:])
+	switch root {
+	case "count", "each", "self", "path", "terraform", "var":
+		// var.* are module inputs: leaves with no in-module dependencies.
+		return ""
+	case "local":
+		if len(names) >= 1 {
+			return "local." + names[0]
+		}
+	case "module":
+		if len(names) >= 2 {
+			return "module." + names[0] + ".output." + names[1]
+		}
+		if len(names) == 1 {
+			return "module." + names[0] + ".output.*"
+		}
+	case "data", "ephemeral":
+		if len(names) >= 2 {
+			return root + "." + names[0] + "." + names[1]
+		}
+	default:
+		if len(names) >= 1 {
+			return root + "." + names[0]
+		}
+	}
+	return ""
+}
+
+// dependsOnAddr maps a depends_on element to the address it targets.
+func dependsOnAddr(tr hcl.Traversal) string {
+	if len(tr) == 0 {
+		return ""
+	}
+	root := tr.RootName()
+	names := attrNames(tr[1:])
+	switch root {
+	case "module":
+		if len(names) >= 1 {
+			return "module." + names[0]
+		}
+	case "data", "ephemeral":
+		if len(names) >= 2 {
+			return root + "." + names[0] + "." + names[1]
+		}
+	case "count", "each", "self", "path", "terraform", "var", "local":
+		return ""
+	default:
+		if len(names) >= 1 {
+			return root + "." + names[0]
+		}
+	}
+	return ""
+}
+
+// formatPath renders a dependency path for messages.
+func formatPath(path []string) string {
+	return strings.Join(path, " -> ")
+}
