@@ -39,6 +39,9 @@ func (r *SharedModuleCreateVariableRule) Check(runner tflint.Runner) error {
 		}
 		return runner.EmitIssue(r, `variable "create" needs type = bool, default = true, and nullable = false`, b.Def)
 	}
+	if m.HasJSON {
+		return nil // it may be declared in a JSON file
+	}
 	return runner.EmitIssue(r, `add variable "create" (type = bool, default = true, nullable = false) to switch the whole module off`,
 		m.Blocks[0].Def)
 }
@@ -54,6 +57,14 @@ func gateExprs(b *Block) []hcl.Expression {
 	if b.Type == "module" {
 		if a := b.Attr("create"); a != nil {
 			out = append(out, a.Expr)
+		}
+	}
+	// OpenTofu's lifecycle { enabled = ... } switches a single resource or module off.
+	for _, nb := range b.Body.Blocks {
+		if nb.Type == "lifecycle" {
+			if a, ok := nb.Body.Attributes["enabled"]; ok {
+				out = append(out, a.Expr)
+			}
 		}
 	}
 	return out
@@ -175,10 +186,12 @@ func (r *SharedModuleSecondaryToggleRule) Check(runner tflint.Runner) error {
 		if b.Type != "resource" || len(b.Labels) != 2 {
 			continue
 		}
+		// Switches are variables named create or create_*; other inputs in a gate (values
+		// in a for_each map, sizes) do not make a resource optional.
 		vars := map[string]bool{}
 		for _, g := range gateExprs(b) {
 			for ref := range m.Closure(g) {
-				if strings.HasPrefix(ref, "variable.") {
+				if ref == "variable.create" || strings.HasPrefix(ref, "variable.create_") {
 					vars[ref] = true
 				}
 			}
@@ -318,6 +331,10 @@ func (r *SharedModuleVersionFloorRule) Check(runner tflint.Runner) error {
 			for _, a := range sortedAttrs(nb.Body) {
 				obj, ok := a.Expr.(*hclsyntax.ObjectConsExpr)
 				if !ok {
+					// Legacy form: aws = "~> 5.0".
+					if err := check(a.Name+" version", a.Expr); err != nil {
+						return err
+					}
 					continue
 				}
 				for _, item := range obj.Items {

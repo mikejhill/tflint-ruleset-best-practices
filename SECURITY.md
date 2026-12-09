@@ -12,7 +12,7 @@ Include the affected version, a minimal configuration that reproduces the proble
 
 ## Release integrity
 
-Release archives carry GitHub artifact attestations, which `tflint --init` verifies. To verify by hand:
+Release archives carry GitHub artifact attestations. TFLint v0.55+ verifies them on `tflint --init`; set `signature = "attestation"` in the plugin block to make verification mandatory. To verify by hand:
 
 ```sh
 gh attestation verify tflint-ruleset-best-practices_linux_amd64.zip --repo mikejhill/tflint-ruleset-best-practices

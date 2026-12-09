@@ -34,9 +34,9 @@ resource "null_resource" "x" {
 ```
 
 ```
-Warning: Redundant depends_on entry: aws_lambda_function.fn already references aws_iam_role.lambda (main.tf:32), which implies this dependency
-Warning: Redundant depends_on entry: dependency on aws_vpc.main is already implied via aws_network_interface.eni -> aws_subnet.a -> aws_vpc.main
-Warning: Redundant depends_on entry: "null_resource.a" is listed more than once in depends_on
+Error: Redundant depends_on entry: aws_lambda_function.fn already references aws_iam_role.lambda (main.tf:32), which implies this dependency
+Error: Redundant depends_on entry: dependency on aws_vpc.main is already implied via aws_network_interface.eni -> aws_subnet.a -> aws_vpc.main
+Error: Redundant depends_on entry: "null_resource.a" is listed more than once in depends_on
 ```
 
 ## Why

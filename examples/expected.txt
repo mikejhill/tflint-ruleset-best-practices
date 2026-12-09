@@ -13,7 +13,7 @@ modules/queue/main.tf:10 shared_module_version_floor
 modules/queue/main.tf:14 shared_module_backend
 modules/queue/main.tf:17 shared_module_provider
 modules/queue/main.tf:21 shared_module_create_flag
-modules/queue/main.tf:26 shared_module_create_gate
-modules/queue/main.tf:30 shared_module_create_gate
+modules/queue/main.tf:32 shared_module_secondary_toggle
+modules/queue/main.tf:38 shared_module_create_gate
 modules/queue/main.tf:4 shared_module_create_variable
 modules/queue/main.tf:4 shared_module_readme

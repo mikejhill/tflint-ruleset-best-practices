@@ -8,7 +8,16 @@ Applies to: every module.
 
 ```hcl
 resource "aws_lambda_function" "this" {
-  depends_on = [aws_iam_role_policy.this] # issue: why?
+  depends_on = [aws_iam_role_policy.this]
+}
+```
+
+Any comment on the line above `depends_on` or inside its brackets counts, so this example has none.
+
+```hcl
+resource "aws_lambda_function" "this" {
+  # The function assumes the role at create time, so its inline policy must exist first.
+  depends_on = [aws_iam_role_policy.this]
 }
 ```
 

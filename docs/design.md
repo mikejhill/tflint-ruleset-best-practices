@@ -34,6 +34,11 @@ The `depends_on_*` rules build a static graph per module:
 | `var.*`, module outputs, anything outside the module | None (leaf) |
 
 - A reference to `module.x.out` waits only for that output, so it never makes `depends_on = [module.x]` redundant.
+- A module call's input references order only the child objects that read those inputs, so they never make the call's own `depends_on` redundant, and paths do not pass through them.
+- A data source's `depends_on` also decides when it is read. Only a duplicate or a direct reference to the same managed resource makes an entry redundant there; paths through locals or other objects do not.
+- Objects that an override file also declares are skipped, and paths do not pass through them, because Terraform merges the two declarations.
+- `depends_on` entries are whole objects; references to one instance (`x.r[0].id`) order the whole object, as Terraform's graph does.
+- Autofix is offered only when no comment sits inside or directly above the argument, so suppressions and explanations are never deleted.
 - `lifecycle`, `provisioner`, `connection`, `provider`, and `providers` add no edges. Their dependency semantics vary, and leaving them out can only hide a finding.
 - Removing every entry `depends_on_redundant` reports, all at once, keeps the same ordering: in an acyclic graph an edge implied by another path can be dropped without changing reachability.
 

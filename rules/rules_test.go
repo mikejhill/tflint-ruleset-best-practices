@@ -414,7 +414,9 @@ resource "aws_s3_bucket" "extra" {
 `, true),
 		fmt.Sprintf("shared_module_create_gate:%d", n+11), fmt.Sprintf("shared_module_create_gate:%d", n+15),
 		fmt.Sprintf("shared_module_create_gate:%d", n+23), fmt.Sprintf("shared_module_create_gate:%d", n+31),
-		fmt.Sprintf("shared_module_create_gate:%d", n+36))
+		fmt.Sprintf("shared_module_create_gate:%d", n+36),
+		// negated and wrong_branch are both switched only by var.create.
+		fmt.Sprintf("shared_module_secondary_toggle:%d", n+23))
 }
 
 func TestOptionalFlagMustControlExistence(t *testing.T) {
@@ -623,4 +625,236 @@ func TestDocLinkUsesVersionTag(t *testing.T) {
 		t.Errorf("link: %s", got)
 	}
 	NewRuleSet("0.0.0")
+}
+
+// ---------------------------------------------------------------- review round 1
+
+func TestModuleInputDoesNotReplaceDependsOn(t *testing.T) {
+	expect(t, run(t, `
+resource "aws_iam_role" "app" {}
+
+module "svc" {
+  source  = "./svc"
+  role_id = aws_iam_role.app.id
+
+  # Every child object must wait for the role, not only those that read role_id.
+  depends_on = [aws_iam_role.app]
+}
+`, false), "depends_on_module:9")
+}
+
+func TestDataSourceDependsOnOnlyRedundantForDirectManagedReference(t *testing.T) {
+	expect(t, run(t, `
+resource "aws_s3_bucket" "b" {}
+
+locals {
+  bucket = aws_s3_bucket.b.id
+}
+
+data "aws_s3_objects" "via_local" {
+  bucket = local.bucket
+
+  # Read after the bucket changes.
+  depends_on = [aws_s3_bucket.b]
+}
+
+data "aws_s3_objects" "direct" {
+  bucket = aws_s3_bucket.b.id
+
+  # Read after the bucket changes.
+  depends_on = [aws_s3_bucket.b]
+}
+`, false), "depends_on_data_source:12", "depends_on_data_source:19", "depends_on_redundant:19")
+}
+
+func TestExplicitResourcePrefixKeepsNames(t *testing.T) {
+	expect(t, run(t, `
+resource "terraform_data" "a" {}
+resource "terraform_data" "b" {}
+
+resource "terraform_data" "c" {
+  # Ordering only.
+  depends_on = [resource.terraform_data.a, resource.terraform_data.b]
+}
+`, false))
+}
+
+func TestOverriddenObjectsAreSkipped(t *testing.T) {
+	src := map[string]string{
+		"z.tf": `
+resource "terraform_data" "a" {}
+
+resource "terraform_data" "b" {
+  input = terraform_data.a.id
+
+  # Ordering.
+  depends_on = [terraform_data.a]
+}
+`,
+		"override.tf": `
+resource "terraform_data" "b" {
+  input = "literal"
+}
+`,
+	}
+	runner := helper.TestRunner(t, src)
+	if err := NewDependsOnRedundantRule().Check(runner); err != nil {
+		t.Fatal(err)
+	}
+	if len(runner.Issues) != 0 {
+		t.Errorf("override-merged object reported: %v", runner.Issues)
+	}
+}
+
+func TestCommentsBlockAutofix(t *testing.T) {
+	src := `
+resource "terraform_data" "a" {}
+
+resource "terraform_data" "b" {
+  input = terraform_data.a.id
+  depends_on = [
+    terraform_data.a,
+    # tflint-ignore: depends_on_redundant
+    terraform_data.a,
+  ]
+}
+`
+	runner := helper.TestRunner(t, map[string]string{"main.tf": src})
+	if err := NewDependsOnRedundantRule().Check(runner); err != nil {
+		t.Fatal(err)
+	}
+	if len(runner.Issues) == 0 {
+		t.Fatal("expected issues")
+	}
+	helper.AssertChanges(t, map[string]string{}, runner.Changes())
+}
+
+func TestSourceArgumentOfResourceIsAReference(t *testing.T) {
+	expect(t, run(t, `
+resource "local_file" "original" {}
+
+resource "local_file" "copy" {
+  source     = local_file.original.filename
+  depends_on = [local_file.original]
+}
+`, false), "depends_on_redundant:6", "depends_on_undocumented:6")
+}
+
+func TestDependsOnScopes(t *testing.T) {
+	expect(t, run(t, `
+locals {
+  depends_on = []
+}
+
+data "aws_s3_objects" "none" {
+  bucket     = "x"
+  depends_on = []
+}
+
+module "m" {
+  source     = "./m"
+  depends_on = []
+}
+
+check "health" {
+  data "terraform_remote_state" "other" {
+    backend    = "s3"
+    depends_on = [module.m]
+  }
+}
+`, false), "depends_on_undocumented:19", "remote_state_data_source:17")
+}
+
+func TestCountLengthInsideToggleIsFine(t *testing.T) {
+	expect(t, run(t, `
+resource "terraform_data" "one" {
+  count = length(var.names) > 0 ? 1 : 0
+}
+
+resource "terraform_data" "many" {
+  count = (length(var.names))
+}
+`, false), "count_from_length:7")
+}
+
+func TestOpenTofuEnabledIsAGate(t *testing.T) {
+	withReadme(t, readme)
+	expect(t, run(t, sharedOK+`
+resource "aws_s3_bucket" "logs" {
+  lifecycle {
+    enabled = local.create
+  }
+}
+`, true))
+}
+
+func TestNestedFlagIsUsed(t *testing.T) {
+	withReadme(t, readme)
+	expect(t, run(t, sharedOK+`
+variable "create_extra" {
+  type     = bool
+  default  = false
+  nullable = false
+}
+
+resource "aws_s3_bucket" "extra" {
+  count = var.create ? (var.create_extra ? 1 : 0) : 0
+}
+`, true))
+}
+
+func TestForEachValuesAreNotSwitches(t *testing.T) {
+	withReadme(t, readme)
+	n := sharedOKLines
+	expect(t, run(t, sharedOK+`
+resource "aws_iam_role" "other" {
+  for_each = local.create ? { only = var.tag } : {}
+}
+`, true), fmt.Sprintf("shared_module_secondary_toggle:%d", n+2))
+}
+
+func TestSensitiveDefaultInParentheses(t *testing.T) {
+	expect(t, run(t, `
+variable "a" {
+  sensitive = (true)
+  default   = "secret"
+}
+
+variable "b" {
+  sensitive = true
+  default   = (null)
+}
+`, false), "sensitive_variable_default:4")
+}
+
+func TestLegacyProviderVersionString(t *testing.T) {
+	withReadme(t, readme)
+	expect(t, run(t, sharedOK+`
+terraform {
+  required_providers {
+    aws = "~> 5.0"
+  }
+}
+`, true), fmt.Sprintf("shared_module_version_floor:%d", sharedOKLines+4))
+}
+
+func TestPresenceRulesTrustJSONFiles(t *testing.T) {
+	sharedPatterns, rootPatterns = []string{"."}, []string{"."}
+	t.Cleanup(func() { sharedPatterns, rootPatterns = nil, nil })
+	withReadme(t, readme)
+	files := map[string]string{
+		"main.tf":           "resource \"terraform_data\" \"this\" {\n  count = var.create ? 1 : 0\n}\n",
+		"variables.tf.json": `{"variable": {"create": {"type": "bool", "default": true, "nullable": false}}}`,
+	}
+	for _, rule := range []interface {
+		Check(tflint.Runner) error
+	}{NewSharedModuleCreateVariableRule(), NewRootModuleBackendRule()} {
+		runner := helper.TestRunner(t, files)
+		if err := rule.Check(runner); err != nil {
+			t.Fatal(err)
+		}
+		if len(runner.Issues) != 0 {
+			t.Errorf("reported with JSON present: %v", runner.Issues)
+		}
+	}
 }

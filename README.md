@@ -38,13 +38,17 @@ Every rule is enabled with severity `error`. See [docs/rules](docs/rules/README.
 
 ## Install
 
-Requires TFLint v0.50 or later. Add the plugin to `.tflint.hcl` and run `tflint --init`:
+Requires TFLint v0.50 or later; v0.55 or later verifies release attestations. Add the plugin to `.tflint.hcl` and run `tflint --init`:
 
 ```hcl
 plugin "best-practices" {
   enabled = true
   version = "0.1.0"
   source  = "github.com/mikejhill/tflint-ruleset-best-practices"
+
+  # Refuse a release without a valid GitHub artifact attestation (TFLint
+  # versions with the signature attribute; older ones verify when they can).
+  signature = "attestation"
 
   # Folders, relative to where TFLint starts, that hold shared modules and root
   # configurations. Glob syntax per path segment (Go path.Match). Rules scoped to
@@ -54,14 +58,16 @@ plugin "best-practices" {
 }
 ```
 
-`tflint --init` verifies the release's GitHub artifact attestation before installing it.
+Every release carries GitHub artifact attestations. `signature = "attestation"` makes `tflint --init` refuse to install a release whose attestation does not verify.
 
 Then lint every module:
 
 ```sh
 tflint --init
-tflint --recursive
+tflint --recursive --config "$(pwd)/.tflint.hcl"
 ```
+
+Pass the config by absolute path: with `--recursive`, TFLint looks for `.tflint.hcl` in each module folder, so a relative or default config applies only where a copy exists.
 
 ### Recommended companion configuration
 

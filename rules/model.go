@@ -25,6 +25,9 @@ func (b *Block) Attr(name string) *hclsyntax.Attribute {
 // Module is the parsed content of the module under inspection.
 type Module struct {
 	Blocks []*Block
+	// HasJSON is true when the module also has JSON files, which are not read. Rules that
+	// report something missing stay quiet then, because it may be declared there.
+	HasJSON bool
 	// nodes maps a dependency address (aws_s3_bucket.this, data.x.y, module.m, local.l,
 	// variable.v, output.o) to the block or local attribute that declares it.
 	nodes map[string]bool
@@ -61,6 +64,7 @@ func LoadModule(runner tflint.Runner) (*Module, error) {
 		file := files[name]
 		body, ok := file.Body.(*hclsyntax.Body)
 		if !ok {
+			m.HasJSON = true
 			continue
 		}
 		m.comments[name] = commentLines(file.Bytes, name)
@@ -88,6 +92,22 @@ func commentLines(src []byte, filename string) map[int]bool {
 		}
 	}
 	return lines
+}
+
+// WithChecks returns the top-level blocks followed by the data blocks nested in check blocks.
+func (m *Module) WithChecks() []*Block {
+	out := append([]*Block(nil), m.Blocks...)
+	for _, b := range m.Blocks {
+		if b.Type != "check" {
+			continue
+		}
+		for _, nb := range b.Body.Blocks {
+			if nb.Type == "data" {
+				out = append(out, &Block{Type: nb.Type, Labels: nb.Labels, Body: nb.Body, Def: nb.DefRange(), File: b.File})
+			}
+		}
+	}
+	return out
 }
 
 // Address returns the dependency address a block declares, or "".
@@ -275,6 +295,9 @@ func (m *Module) Closure(expr hcl.Expression) map[string]bool {
 // It understands parentheses, &&, ||, conditionals with an empty false branch, and locals;
 // anything else counts as not gated.
 func (m *Module) OffWhen(expr hcl.Expression, switchVar string, seen map[string]bool) bool {
+	if isEmpty(expr) {
+		return true
+	}
 	switch e := expr.(type) {
 	case *hclsyntax.ParenthesesExpr:
 		return m.OffWhen(e.Expression, switchVar, seen)
@@ -364,14 +387,26 @@ func exprSource(b *Block, name string) string {
 	if a == nil {
 		return ""
 	}
-	if t, ok := a.Expr.(*hclsyntax.ScopeTraversalExpr); ok {
+	expr := unparen(a.Expr)
+	if t, ok := expr.(*hclsyntax.ScopeTraversalExpr); ok {
 		return t.Traversal.RootName()
 	}
-	if l, ok := a.Expr.(*hclsyntax.LiteralValueExpr); ok && l.Val.Type().FriendlyName() == "bool" && l.Val.IsKnown() && !l.Val.IsNull() {
+	if l, ok := expr.(*hclsyntax.LiteralValueExpr); ok && l.Val.Type().FriendlyName() == "bool" && l.Val.IsKnown() && !l.Val.IsNull() {
 		if l.Val.True() {
 			return "true"
 		}
 		return "false"
 	}
 	return "?"
+}
+
+// unparen strips any parentheses around an expression.
+func unparen(expr hclsyntax.Expression) hclsyntax.Expression {
+	for {
+		p, ok := expr.(*hclsyntax.ParenthesesExpr)
+		if !ok {
+			return expr
+		}
+		expr = p.Expression
+	}
 }

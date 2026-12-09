@@ -6,7 +6,9 @@ Applies to: root configurations (folders matched by `root_modules`).
 
 ## Why
 
-Local state lives on one machine, has no locking, and is lost with the checkout. Two people or two pipelines applying at once corrupt it.
+Local state lives in one working copy: other people and pipelines cannot see or lock it, it is not backed up or encrypted, and it is lost with the checkout. Its lock only protects runs on the same machine.
+
+The rule checks that a remote backend is declared. Whether that backend locks (for example `use_lockfile` on S3) is up to its settings; turn locking on.
 
 ## How to fix
 

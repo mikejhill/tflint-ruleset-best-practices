@@ -109,7 +109,13 @@ func (r *CountFromLengthRule) Check(runner tflint.Runner) error {
 	}
 	for _, b := range m.Blocks {
 		a := b.Attr("count")
-		if a == nil || !gatedKinds[b.Type] || !callsFunction(a.Expr, "length") {
+		if a == nil || !gatedKinds[b.Type] {
+			continue
+		}
+		// Only count = length(...) itself; length() inside a condition (length(x) > 0 ? 1 : 0)
+		// is a toggle.
+		call, ok := unparen(a.Expr).(*hclsyntax.FunctionCallExpr)
+		if !ok || call.Name != "length" {
 			continue
 		}
 		if err := runner.EmitIssue(r, "count uses length(); use for_each over a map or set so instances keep "+
@@ -118,17 +124,6 @@ func (r *CountFromLengthRule) Check(runner tflint.Runner) error {
 		}
 	}
 	return nil
-}
-
-func callsFunction(expr hclsyntax.Expression, name string) bool {
-	found := false
-	_ = hclsyntax.VisitAll(expr, func(n hclsyntax.Node) hcl.Diagnostics {
-		if f, ok := n.(*hclsyntax.FunctionCallExpr); ok && f.Name == name {
-			found = true
-		}
-		return nil
-	})
-	return found
 }
 
 // ---------------------------------------------------------------- hardcoded values
@@ -278,7 +273,7 @@ func (r *RemoteStateDataSourceRule) Check(runner tflint.Runner) error {
 	if err != nil {
 		return err
 	}
-	for _, b := range m.Blocks {
+	for _, b := range m.WithChecks() {
 		if b.Type != "data" || len(b.Labels) != 2 || b.Labels[0] != "terraform_remote_state" {
 			continue
 		}
@@ -313,7 +308,7 @@ func (r *SensitiveVariableDefaultRule) Check(runner tflint.Runner) error {
 		if d == nil {
 			continue
 		}
-		if lit, ok := d.Expr.(*hclsyntax.LiteralValueExpr); ok && lit.Val.IsNull() {
+		if lit, ok := unparen(d.Expr).(*hclsyntax.LiteralValueExpr); ok && lit.Val.IsNull() {
 			continue
 		}
 		if err := runner.EmitIssue(r, fmt.Sprintf("variable %q is sensitive but has a default, which stores the value in "+

@@ -34,11 +34,14 @@ func (r *RootModuleBackendRule) Check(runner tflint.Runner) error {
 			case nb.Type == "backend" && len(nb.Labels) == 1 && nb.Labels[0] != "local":
 				return nil
 			case nb.Type == "backend":
-				return runner.EmitIssue(r, "the local backend keeps state on one machine with no locking; "+
-					"use a remote backend with locking and encryption", nb.DefRange())
+				return runner.EmitIssue(r, "the local backend keeps state in one working copy, where it is "+
+					"not shared, backed up, or encrypted; use a remote backend with locking and encryption", nb.DefRange())
 			}
 		}
 	}
+	if m.HasJSON {
+		return nil // it may be declared in a JSON file
+	}
 	return runner.EmitIssue(r, "declare a remote backend (terraform { backend \"...\" {} }) or a cloud block; "+
-		"without one, state stays in a local file with no locking", m.Blocks[0].Def)
+		"without one, state stays in a local file that is not shared, backed up, or encrypted", m.Blocks[0].Def)
 }

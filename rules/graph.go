@@ -1,6 +1,7 @@
 package rules
 
 import (
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -30,6 +31,10 @@ type node struct {
 	Refs map[string][]hcl.Range
 	// DependsOn is the parsed depends_on argument, if present.
 	DependsOn *dependsOn
+	// Overridden marks an object that an override file (override.tf, *_override.tf) also
+	// declares. Terraform merges the two, which this graph does not model, so rules skip it
+	// and its edges are not followed.
+	Overridden bool
 }
 
 // dependsOn is a parsed depends_on argument.
@@ -85,9 +90,12 @@ func nodeRange(n *node) hcl.Range {
 // depends_on targets. Explicit depends_on entries targeting skipAddr are
 // omitted (all of them, so a duplicated entry cannot justify itself).
 func (n *node) edges(skipAddr string) []string {
+	if n.Overridden {
+		return nil
+	}
 	seen := map[string]bool{}
 	var out []string
-	for addr := range n.Refs {
+	for addr := range n.implicitRefs() {
 		if !seen[addr] {
 			seen[addr] = true
 			out = append(out, addr)
@@ -104,6 +112,16 @@ func (n *node) edges(skipAddr string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// implicitRefs returns the references that order the whole object behind their targets.
+// A module call's input references order only the child objects that read those inputs,
+// so they never stand in for depends_on on the call.
+func (n *node) implicitRefs() map[string][]hcl.Range {
+	if n.Kind == kindModule {
+		return nil
+	}
+	return n.Refs
 }
 
 // pathTo returns the shortest dependency path from `from` to `target`,
@@ -162,10 +180,21 @@ func buildGraph(runner tflint.Runner) (*graph, error) {
 	}
 	sort.Strings(names)
 
+	overridden := map[string]bool{}
 	for _, name := range names {
 		body, ok := files[name].Body.(*hclsyntax.Body)
 		if !ok {
 			continue
+		}
+		override := isOverrideFile(name)
+		add := func(n *node) {
+			if override {
+				overridden[n.Addr] = true
+			}
+			if _, exists := g.Nodes[n.Addr]; exists && override {
+				return // keep the primary declaration; it is marked overridden below
+			}
+			g.Nodes[n.Addr] = n
 		}
 		for _, block := range body.Blocks {
 			switch block.Type {
@@ -179,20 +208,24 @@ func buildGraph(runner tflint.Runner) (*graph, error) {
 					addr = block.Type + "." + addr
 					kind = block.Type
 				}
-				g.Nodes[addr] = newBlockNode(addr, kind, block)
+				add(newBlockNode(addr, kind, block))
 			case "module":
 				if len(block.Labels) != 1 {
 					continue
 				}
-				addr := "module." + block.Labels[0]
-				g.Nodes[addr] = newBlockNode(addr, kindModule, block)
+				add(newBlockNode("module."+block.Labels[0], kindModule, block))
 			case "locals":
 				for attrName, attr := range block.Body.Attributes {
 					n := &node{Addr: "local." + attrName, Kind: kindLocal, Refs: map[string][]hcl.Range{}}
 					addExprRefs(attr.Expr, n.Refs, nil)
-					g.Nodes[n.Addr] = n
+					add(n)
 				}
 			}
+		}
+	}
+	for addr := range overridden {
+		if n, ok := g.Nodes[addr]; ok {
+			n.Overridden = true
 		}
 	}
 	return g, nil
@@ -205,14 +238,16 @@ func buildGraph(runner tflint.Runner) (*graph, error) {
 // dependency semantics vary by Terraform version, and omitting them can only
 // produce false negatives.
 var (
-	ignoredTopAttrs  = map[string]bool{"depends_on": true, "provider": true, "providers": true, "source": true, "version": true}
-	ignoredTopBlocks = map[string]bool{"lifecycle": true, "provisioner": true, "connection": true}
+	ignoredTopAttrs = map[string]bool{"depends_on": true, "provider": true, "providers": true}
+	// source and version of a module call name the module, not objects.
+	ignoredModuleAttrs = map[string]bool{"source": true, "version": true}
+	ignoredTopBlocks   = map[string]bool{"lifecycle": true, "provisioner": true, "connection": true}
 )
 
 func newBlockNode(addr, kind string, block *hclsyntax.Block) *node {
 	n := &node{Addr: addr, Kind: kind, Block: block, Refs: map[string][]hcl.Range{}}
 	for name, attr := range block.Body.Attributes {
-		if ignoredTopAttrs[name] {
+		if ignoredTopAttrs[name] || (kind == kindModule && ignoredModuleAttrs[name]) {
 			continue
 		}
 		addExprRefs(attr.Expr, n.Refs, nil)
@@ -283,12 +318,33 @@ func parseDependsOn(attr *hclsyntax.Attribute) *dependsOn {
 	}
 	for _, elem := range tuple.Exprs {
 		entry := dependsOnEntry{Range: elem.Range()}
-		if st, ok := elem.(*hclsyntax.ScopeTraversalExpr); ok {
+		if st, ok := elem.(*hclsyntax.ScopeTraversalExpr); ok && !hasIndex(st.Traversal) {
 			entry.Addr = dependsOnAddr(st.Traversal)
 		}
 		d.Entries = append(d.Entries, entry)
 	}
 	return d
+}
+
+// hasIndex reports whether a traversal selects an instance ([0], ["key"]).
+func hasIndex(tr hcl.Traversal) bool {
+	for _, step := range tr {
+		if _, ok := step.(hcl.TraverseIndex); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// isOverrideFile reports whether Terraform treats a file as an override file.
+func isOverrideFile(name string) bool {
+	base := filepath.Base(name)
+	for _, ext := range []string{".tf", ".tf.json", ".tofu", ".tofu.json"} {
+		if stem, ok := strings.CutSuffix(base, ext); ok {
+			return stem == "override" || strings.HasSuffix(stem, "_override")
+		}
+	}
+	return false
 }
 
 // attrNames returns the leading attribute-name steps of a relative traversal.
@@ -336,6 +392,11 @@ func referenceAddr(tr hcl.Traversal) string {
 		if len(names) >= 2 {
 			return root + "." + names[0] + "." + names[1]
 		}
+	case "resource":
+		// resource.TYPE.NAME is the explicit form of TYPE.NAME.
+		if len(names) >= 2 {
+			return names[0] + "." + names[1]
+		}
 	default:
 		if len(names) >= 1 {
 			return root + "." + names[0]
@@ -359,6 +420,10 @@ func dependsOnAddr(tr hcl.Traversal) string {
 	case "data", "ephemeral":
 		if len(names) >= 2 {
 			return root + "." + names[0] + "." + names[1]
+		}
+	case "resource":
+		if len(names) >= 2 {
+			return names[0] + "." + names[1]
 		}
 	case "count", "each", "self", "path", "terraform", "var", "local":
 		return ""

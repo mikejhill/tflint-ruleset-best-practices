@@ -23,10 +23,19 @@ variable "create_policy" { # shared_module_create_flag: turns nothing off
   default = true
 }
 
-resource "aws_sqs_queue" "this" { # shared_module_create_gate
+resource "aws_sqs_queue" "this" {
+  count = var.create ? 1 : 0
+
   name = "example"
 }
 
-resource "aws_sqs_queue" "dead_letter" { # shared_module_create_gate
+resource "aws_sqs_queue" "dead_letter" { # shared_module_secondary_toggle
+  count = var.create ? 1 : 0
+
   name = "example-dlq"
+}
+
+resource "aws_sqs_queue_policy" "this" { # shared_module_create_gate
+  queue_url = aws_sqs_queue.this[0].id
+  policy    = "{}"
 }
