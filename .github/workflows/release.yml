@@ -73,12 +73,12 @@ jobs:
             echo "deferred=true" >> "$GITHUB_OUTPUT"
           fi
       - if: steps.tag.outputs.deferred != 'true'
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.tag.outputs.sha }}
           persist-credentials: false
       - if: steps.tag.outputs.deferred != 'true'
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - name: Build release archives
@@ -87,7 +87,7 @@ jobs:
           VERSION: ${{ steps.tag.outputs.version }}
         run: make dist VERSION="$VERSION"
       - if: steps.tag.outputs.deferred != 'true'
-        uses: terraform-linters/setup-tflint@v6
+        uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
         with:
           tflint_version: v0.66.0
       # Install the archive the way `tflint --init` would and check that TFLint
@@ -106,7 +106,7 @@ jobs:
           echo "$out"
           grep -F "ruleset.best-practices ($VERSION)" <<< "$out"
       - if: steps.tag.outputs.deferred != 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-files
           path: release-files/
@@ -128,11 +128,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.build.outputs.tag }}
         run: gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-files
           path: release-files/
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: release-files/*
       - name: Attach files, keeping any already attached
