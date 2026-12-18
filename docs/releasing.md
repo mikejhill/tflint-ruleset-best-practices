@@ -21,3 +21,8 @@ If a release run fails after the tag exists, rerun the build from the tag. It ne
 ```sh
 gh workflow run release.yml --ref vX.Y.Z
 ```
+
+The repository requires every action to be pinned to a full commit SHA, and a
+tag run uses the workflow file as it was at that tag. Tags whose `release.yml`
+still uses tag refs (`v0.1.0`) therefore cannot be rebuilt this way; ship a new
+patch release instead.
