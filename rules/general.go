@@ -137,9 +137,17 @@ func countIsLength(expr hclsyntax.Expression) bool {
 		case "can", "signum":
 			return false
 		case "try", "coalesce":
-			// The first argument that succeeds (try) or is not null (coalesce) is the value;
-			// later arguments are fallbacks.
-			return len(e.Args) > 0 && countIsLength(e.Args[0])
+			// The first argument that succeeds (try) or is not null (coalesce) is the value,
+			// so arguments after one that always has a value are never used.
+			for _, a := range e.Args {
+				if countIsLength(a) {
+					return true
+				}
+				if alwaysSet(a) {
+					return false
+				}
+			}
+			return false
 		case "min":
 			// min(1, length(x)) creates at most one instance: a toggle.
 			for _, a := range e.Args {
@@ -162,6 +170,20 @@ func countIsLength(expr hclsyntax.Expression) bool {
 		case hclsyntax.OpAdd, hclsyntax.OpSubtract, hclsyntax.OpMultiply, hclsyntax.OpDivide, hclsyntax.OpModulo:
 			return countIsLength(e.LHS) || countIsLength(e.RHS)
 		}
+	}
+	return false
+}
+
+// alwaysSet reports whether an argument of try() or coalesce() ends the search for a value: a
+// number written out, or a plain variable or local. Those may be null in coalesce(), but the
+// fallback is then a default size, not the usual one.
+func alwaysSet(expr hclsyntax.Expression) bool {
+	switch e := unparen(expr).(type) {
+	case *hclsyntax.LiteralValueExpr:
+		return !e.Val.IsNull()
+	case *hclsyntax.ScopeTraversalExpr:
+		root := e.Traversal.RootName()
+		return len(e.Traversal) == 2 && (root == "var" || root == "local")
 	}
 	return false
 }

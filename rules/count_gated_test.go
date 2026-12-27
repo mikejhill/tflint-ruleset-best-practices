@@ -132,14 +132,17 @@ resource "aws_iam_role" "this" {
 
 func TestFixedLengthCounts(t *testing.T) {
 	for count, want := range map[string]int{
-		"try(length([var.names[0]]), 0)":   0,
-		"signum(length(var.names))":        0,
-		"length([var.a, var.b])":           0,
-		"length({ a = 1, \"b\" = 2 })":     0,
-		"length({ a = 1, (var.key) = 2 })": 1,
-		"length([var.names]...)":           1,
-		"try(length(var.names), 0)":        1,
-		"length([for n in var.names : n])": 1,
+		"try(length([var.names[0]]), 0)":                    0,
+		"signum(length(var.names))":                         0,
+		"length([var.a, var.b])":                            0,
+		"try(1, length(var.names))":                         0,
+		"try(var.n, length(var.names))":                     0,
+		"try(length([var.names[0]]), length(var.defaults))": 1,
+		"length({ a = 1, \"b\" = 2 })":                      0,
+		"length({ a = 1, (var.key) = 2 })":                  1,
+		"length([var.names]...)":                            1,
+		"try(length(var.names), 0)":                         1,
+		"length([for n in var.names : n])":                  1,
 	} {
 		src := "resource \"aws_sqs_queue\" \"this\" {\n  count = " + count + "\n}\n"
 		if got := issueLines(t, NewCountFromLengthRule(), src); len(got) != want {
@@ -215,5 +218,36 @@ resource "aws_sqs_queue" "this" {
 	}
 	for _, rule := range All() {
 		issueLines(t, rule, sb.String())
+	}
+}
+
+func TestOverriddenLocalReplacesTheValue(t *testing.T) {
+	sharedPatterns = []string{"."}
+	t.Cleanup(func() { sharedPatterns = nil })
+	runner := helper.TestRunner(t, map[string]string{
+		"main.tf": `
+locals {
+  default_on = var.create
+}
+
+resource "aws_sqs_queue" "this" {
+  count = var.create ? 1 : 0
+}
+
+resource "aws_sqs_queue" "dead_letter" {
+  count = var.create && (local.default_on || var.enabled) ? 1 : 0
+}
+`,
+		"a_override.tf": `
+locals {
+  default_on = false
+}
+`,
+	})
+	if err := NewSharedModuleSecondaryToggleRule().Check(runner); err != nil {
+		t.Fatal(err)
+	}
+	if len(runner.Issues) != 0 {
+		t.Errorf("var.enabled is a switch once the override applies: %v", runner.Issues)
 	}
 }
