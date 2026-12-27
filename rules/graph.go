@@ -443,10 +443,15 @@ func instanceMark(tr hcl.Traversal) string {
 	if !ok {
 		return ""
 	}
-	if idx.Key.Type() == cty.Number && idx.Key.IsKnown() && !idx.Key.IsNull() && idx.Key.AsBigFloat().Sign() == 0 {
+	if isZero(idx.Key) {
 		return firstSuffix
 	}
 	return instanceSuffix
+}
+
+// isZero reports whether an instance key is the number 0.
+func isZero(key cty.Value) bool {
+	return key.Type() == cty.Number && key.IsKnown() && !key.IsNull() && key.AsBigFloat().Sign() == 0
 }
 
 // traversalKey renders a traversal, keys included, for duplicate detection.

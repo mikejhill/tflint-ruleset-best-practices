@@ -49,3 +49,20 @@ resource "aws_sqs_queue_policy" "this" { # shared_module_create_gate
   queue_url = var.queue_url
   policy    = "{}"
 }
+
+variable "environment" { # shared_module_nullable_variable
+  type    = string
+  default = "dev"
+}
+
+module "alarms" {
+  source = "../alarms" # shared_module_parent_source
+  create = var.create
+
+  threshold = var.environment == "prod" ? 10 : 100 # shared_module_environment_switch
+  prefix    = terraform.workspace                  # shared_module_workspace
+}
+
+output "queue" {
+  value = try(aws_sqs_queue.this[0], null) # shared_module_output_object
+}

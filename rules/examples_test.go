@@ -18,7 +18,7 @@ var update = flag.Bool("update", false, "rewrite examples/expected.txt")
 // examples/expected.txt, which `make e2e` also checks against real TFLint output.
 func TestExamples(t *testing.T) {
 	root := filepath.Join("..", "examples")
-	dirs := map[string]string{"live/prod": "root", "modules/queue": "shared"}
+	dirs := map[string]string{"live/prod": "root", "live/state": "root", "modules/queue": "shared"}
 	var lines []string
 	for dir, kind := range dirs {
 		files := map[string]string{}

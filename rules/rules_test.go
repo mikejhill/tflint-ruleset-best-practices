@@ -64,7 +64,8 @@ module "part" {
 // sharedOKLines is the number of lines in sharedOK, so tests can name lines after it.
 const sharedOKLines = 47
 
-// run checks src with every rule and returns "rule:line" for each issue.
+// run checks src with every rule and returns "rule:line" for each issue. It leaves out
+// shared_module_nullable_variable, which has its own test, so fixtures need no nullable lines.
 func run(t *testing.T, src string, shared bool) []string {
 	t.Helper()
 	if shared {
@@ -75,6 +76,9 @@ func run(t *testing.T, src string, shared bool) []string {
 	t.Cleanup(func() { sharedPatterns = nil })
 	var out []string
 	for _, rule := range All() {
+		if rule.Name() == "shared_module_nullable_variable" {
+			continue
+		}
 		runner := helper.TestRunner(t, map[string]string{"main.tf": src})
 		if err := rule.Check(runner); err != nil {
 			t.Fatalf("%s: %s", rule.Name(), err)

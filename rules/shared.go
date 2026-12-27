@@ -9,7 +9,6 @@ import (
 	hcl "github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/terraform-linters/tflint-plugin-sdk/tflint"
-	"github.com/zclconf/go-cty/cty"
 )
 
 // Rules for shared modules: the folders matched by the plugin's shared_modules patterns.
@@ -312,24 +311,25 @@ func floorOnly(constraint string) bool {
 
 // Check runs the rule.
 func (r *SharedModuleVersionFloorRule) Check(runner tflint.Runner) error {
-	if ok, err := r.applies(runner); !ok || err != nil {
-		return err
-	}
-	m, err := LoadModule(runner)
-	if err != nil {
-		return err
-	}
+	return r.checkModule(runner, func(m *Module) error {
+		return versionConstraints(m, func(what, constraint string, rng hcl.Range) error {
+			if floorOnly(constraint) {
+				return nil
+			}
+			return runner.EmitIssue(r, fmt.Sprintf("%s constraint %q must be a minimum only (\">= X.Y\"); upper bounds and "+
+				"pins in a shared module block callers from upgrading, so pin in root configurations and the lock file",
+				what, constraint), rng)
+		})
+	})
+}
+
+// versionConstraints calls fn with required_version and each provider's version constraint.
+func versionConstraints(m *Module, fn func(what, constraint string, rng hcl.Range) error) error {
 	check := func(what string, expr hclsyntax.Expression) error {
-		v, diags := expr.Value(nil)
-		if diags.HasErrors() || v.Type() != cty.String || !v.IsKnown() || v.IsNull() {
-			return nil
+		if v, ok := stringValue(expr); ok {
+			return fn(what, v, expr.Range())
 		}
-		if floorOnly(v.AsString()) {
-			return nil
-		}
-		return runner.EmitIssue(r, fmt.Sprintf("%s constraint %q must be a minimum only (\">= X.Y\"); upper bounds and "+
-			"pins in a shared module block callers from upgrading, so pin in root configurations and the lock file",
-			what, v.AsString()), expr.Range())
+		return nil
 	}
 	for _, b := range m.Blocks {
 		if b.Type != "terraform" {
@@ -354,8 +354,7 @@ func (r *SharedModuleVersionFloorRule) Check(runner tflint.Runner) error {
 					continue
 				}
 				for _, item := range obj.Items {
-					key, diags := item.KeyExpr.Value(nil)
-					if diags.HasErrors() || key.Type() != cty.String || key.AsString() != "version" {
+					if key, ok := stringValue(item.KeyExpr); !ok || key != "version" {
 						continue
 					}
 					if err := check(a.Name+" version", item.ValueExpr); err != nil {

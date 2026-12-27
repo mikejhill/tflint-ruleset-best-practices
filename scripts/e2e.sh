@@ -11,7 +11,7 @@ go build -o "$plugin_dir/tflint-ruleset-best-practices$(go env GOEXE)" "$root"
 cd "$root/examples"
 actual=$(mktemp)
 trap 'rm -f "$actual"' EXIT
-for dir in live/prod modules/queue; do
+for dir in live/prod live/state modules/queue; do
   status=0
   out=$(TFLINT_PLUGIN_DIR="$plugin_dir" tflint --chdir="$dir" --config="$PWD/.tflint.hcl" --format=json --force) || status=$?
   if [ "$status" != 0 ] || [ "$(jq '.errors | length' <<<"$out" 2>/dev/null || echo bad)" != "0" ]; then

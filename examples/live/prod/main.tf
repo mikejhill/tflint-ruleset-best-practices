@@ -99,3 +99,55 @@ removed {
 ephemeral "aws_secretsmanager_secret_version" "db" {
   secret_id = "arn:aws:secretsmanager:us-east-1:123456789012:secret:db" # hardcoded_arn
 }
+
+# Secrets, repeatable plans, and escape hatches.
+variable "api_token" { # secret_variable_not_sensitive
+  type = string
+}
+
+variable "settings" {
+  type = any # variable_type_any
+}
+
+data "aws_secretsmanager_secret_version" "api" { # secret_data_source
+  secret_id = "example"
+}
+
+data "external" "version" { # external_data_source
+  program = ["cat", "version.json"]
+}
+
+resource "null_resource" "warm" { # null_resource
+  provisioner "local-exec" { # provisioner
+    command = "true"
+  }
+}
+
+resource "aws_s3_object" "report" {
+  bucket = "example"
+  key    = "report-${timestamp()}.txt" # nondeterministic_function
+
+  lifecycle {
+    ignore_changes = [tags]
+  }
+}
+
+resource "aws_eip" "web" {
+  count = var.api_token == "" ? 0 : 1
+
+  lifecycle {
+    ignore_changes = all # ignore_changes_all
+  }
+}
+
+resource "aws_route53_record" "web" {
+  for_each = toset(aws_eip.web[*].id) # for_each_unknown_key
+
+  name    = each.value
+  type    = "A"
+  zone_id = "example"
+}
+
+output "web_ip" {
+  value = aws_eip.web[0].public_ip # output_unguarded_index
+}

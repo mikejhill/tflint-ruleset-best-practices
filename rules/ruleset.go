@@ -64,6 +64,16 @@ func All() []tflint.Rule {
 		NewHardcodedAMIRule(),
 		NewRemoteStateDataSourceRule(),
 		NewSensitiveVariableDefaultRule(),
+		NewSecretVariableNotSensitiveRule(),
+		NewSecretDataSourceRule(),
+		NewVariableTypeAnyRule(),
+		NewForEachUnknownKeyRule(),
+		NewOutputUnguardedIndexRule(),
+		NewNondeterministicFunctionRule(),
+		NewIgnoreChangesAllRule(),
+		NewProvisionerRule(),
+		NewNullResourceRule(),
+		NewExternalDataSourceRule(),
 		// Shared modules.
 		NewSharedModuleCreateVariableRule(),
 		NewSharedModuleCreateGateRule(),
@@ -73,8 +83,15 @@ func All() []tflint.Rule {
 		NewSharedModuleBackendRule(),
 		NewSharedModuleVersionFloorRule(),
 		NewSharedModuleReadmeRule(),
+		NewSharedModuleNullableVariableRule(),
+		NewSharedModuleOutputObjectRule(),
+		NewSharedModuleParentSourceRule(),
+		NewSharedModuleEnvironmentSwitchRule(),
+		NewSharedModuleWorkspaceRule(),
 		// Root configurations.
 		NewRootModuleBackendRule(),
+		NewRootModuleVersionCeilingRule(),
+		NewRootModuleStateLockRule(),
 	}
 }
 
