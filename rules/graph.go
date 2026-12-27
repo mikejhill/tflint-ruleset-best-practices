@@ -8,6 +8,7 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/terraform-linters/tflint-plugin-sdk/tflint"
+	"github.com/zclconf/go-cty/cty"
 )
 
 // Node kinds in the module dependency graph.
@@ -30,7 +31,8 @@ type node struct {
 	// Refs maps each implicitly referenced address to the source ranges of the references.
 	// A reference to one instance (x.r[0].id) is keyed "x.r[key]": it orders this object
 	// behind that instance only, so it never stands in for depends_on = [x.r], but the
-	// instance still waits for everything x.r's configuration references.
+	// instance still waits for everything x.r's configuration references. x.r[0] counts as
+	// the whole of x.r when x.r's count is at most 1, because it is then the only instance.
 	Refs map[string][]hcl.Range
 	// DependsOn is the parsed depends_on argument, if present.
 	DependsOn *dependsOn
@@ -135,8 +137,12 @@ func (n *node) implicitRefs() map[string][]hcl.Range {
 	return n.Refs
 }
 
-// instanceSuffix marks a reference to a single instance of an object.
-const instanceSuffix = "[key]"
+// Marks on a reference to a single instance of an object: firstSuffix for [0], and
+// instanceSuffix for any other key. resolveFirst replaces firstSuffix once every count is known.
+const (
+	firstSuffix    = "[0]"
+	instanceSuffix = "[key]"
+)
 
 // pathTo returns the shortest dependency path from `from` to `target`,
 // ignoring from's own explicit depends_on entries for `target`. The returned path starts
@@ -195,6 +201,7 @@ func buildGraph(runner tflint.Runner) (*graph, error) {
 	sort.Strings(names)
 
 	overridden := map[string]bool{}
+	locals := map[string]hclsyntax.Expression{}
 	for _, name := range names {
 		body, ok := files[name].Body.(*hclsyntax.Body)
 		if !ok {
@@ -236,6 +243,7 @@ func buildGraph(runner tflint.Runner) (*graph, error) {
 					n := &node{Addr: "local." + attrName, Kind: kindLocal, Refs: map[string][]hcl.Range{}}
 					addExprRefs(attr.Expr, n.Refs, nil)
 					add(n)
+					locals[n.Addr] = attr.Expr
 				}
 			}
 		}
@@ -244,9 +252,77 @@ func buildGraph(runner tflint.Runner) (*graph, error) {
 		if n, ok := g.Nodes[addr]; ok {
 			n.Overridden = true
 		}
+		delete(locals, addr)
 	}
+	g.resolveFirst(locals)
 	g.JSONOverride = g.JSONOverride || unseenConfig(runner)
 	return g, nil
+}
+
+// resolveFirst turns every x.r[0] reference into a reference to the whole of x.r when x.r
+// can have at most one instance, and into a plain instance reference otherwise.
+func (g *graph) resolveFirst(locals map[string]hclsyntax.Expression) {
+	proven := map[string]bool{}
+	for _, n := range g.Nodes {
+		for addr, ranges := range n.Refs {
+			whole, ok := strings.CutSuffix(addr, firstSuffix)
+			if !ok {
+				continue
+			}
+			to := whole + instanceSuffix
+			if t := g.Nodes[whole]; t != nil && t.Block != nil && !t.Overridden {
+				if count, ok := t.Block.Body.Attributes["count"]; ok && atMostOne(count.Expr, locals, proven) {
+					to = whole
+				}
+			}
+			delete(n.Refs, addr)
+			n.Refs[to] = append(n.Refs[to], ranges...)
+			sortRanges(n.Refs[to])
+		}
+	}
+}
+
+// sortRanges orders ranges by position, so messages cite the first reference.
+func sortRanges(ranges []hcl.Range) {
+	sort.SliceStable(ranges, func(i, j int) bool {
+		if ranges[i].Filename != ranges[j].Filename {
+			return ranges[i].Filename < ranges[j].Filename
+		}
+		return ranges[i].Start.Byte < ranges[j].Start.Byte
+	})
+}
+
+// atMostOne reports whether a count is provably 0 or 1: one of those literals, or a
+// conditional whose branches both are, directly or through locals. proven caches the answer
+// per local, so shared locals are followed once; a local is false while it is being followed,
+// which ends cycles.
+func atMostOne(expr hclsyntax.Expression, locals map[string]hclsyntax.Expression, proven map[string]bool) bool {
+	switch e := unparen(expr).(type) {
+	case *hclsyntax.LiteralValueExpr:
+		if e.Val.Type() != cty.Number || !e.Val.IsKnown() || e.Val.IsNull() {
+			return false
+		}
+		f, _ := e.Val.AsBigFloat().Float64()
+		return f == 0 || f == 1
+	case *hclsyntax.ConditionalExpr:
+		return atMostOne(e.TrueResult, locals, proven) && atMostOne(e.FalseResult, locals, proven)
+	case *hclsyntax.ScopeTraversalExpr:
+		if e.Traversal.RootName() != "local" || len(e.Traversal) != 2 {
+			return false
+		}
+		key := referenceAddr(e.Traversal)
+		le, ok := locals[key]
+		if !ok {
+			return false
+		}
+		if done, ok := proven[key]; ok {
+			return done
+		}
+		proven[key] = false
+		proven[key] = atMostOne(le, locals, proven)
+		return proven[key]
+	}
+	return false
 }
 
 // Top-level arguments and blocks that are excluded from implicit references.
@@ -323,9 +399,7 @@ func addExprRefs(expr hclsyntax.Expression, refs map[string][]hcl.Range, shadow 
 			continue
 		}
 		if addr := referenceAddr(tr); addr != "" {
-			if instanceRef(tr) {
-				addr += instanceSuffix
-			}
+			addr += instanceMark(tr)
 			refs[addr] = append(refs[addr], tr.SourceRange())
 		}
 	}
@@ -352,21 +426,27 @@ func parseDependsOn(attr *hclsyntax.Attribute) *dependsOn {
 	return d
 }
 
-// instanceRef reports whether a reference selects one instance of a resource, data source,
-// or ephemeral resource (x.r[0].id) rather than the whole object.
-func instanceRef(tr hcl.Traversal) bool {
+// instanceMark returns the suffix for a reference that selects one instance of a resource,
+// data source, or ephemeral resource (x.r[0].id), or "" for a reference to the whole object.
+func instanceMark(tr hcl.Traversal) string {
 	pos := 2 // TYPE.NAME[key]
 	switch tr.RootName() {
 	case "data", "ephemeral", "resource":
 		pos = 3 // data.TYPE.NAME[key]
 	case "local", "module", "var", "count", "each", "self", "path", "terraform":
-		return false
+		return ""
 	}
 	if len(tr) <= pos {
-		return false
+		return ""
 	}
-	_, ok := tr[pos].(hcl.TraverseIndex)
-	return ok
+	idx, ok := tr[pos].(hcl.TraverseIndex)
+	if !ok {
+		return ""
+	}
+	if idx.Key.Type() == cty.Number && idx.Key.IsKnown() && !idx.Key.IsNull() && idx.Key.AsBigFloat().Sign() == 0 {
+		return firstSuffix
+	}
+	return instanceSuffix
 }
 
 // traversalKey renders a traversal, keys included, for duplicate detection.

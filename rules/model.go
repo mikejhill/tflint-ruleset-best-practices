@@ -38,6 +38,12 @@ type Module struct {
 	edges map[string]map[string]bool
 	// locals maps local.<name> to its expression.
 	locals map[string]hclsyntax.Expression
+	// Results per local, so locals that share others are followed once: switchRefs,
+	// onWithCreate, conditionRefs, and OffWhen (keyed by variable and local).
+	switches   map[string]map[string]bool
+	createOn   map[string]bool
+	conditions map[string]map[string]bool
+	off        map[string]bool
 	// comments maps file name to the set of line numbers that hold a comment.
 	comments map[string]map[int]bool
 }
@@ -63,6 +69,10 @@ func LoadModule(runner tflint.Runner) (*Module, error) {
 		nodes:         map[string]bool{},
 		edges:         map[string]map[string]bool{},
 		locals:        map[string]hclsyntax.Expression{},
+		switches:      map[string]map[string]bool{},
+		createOn:      map[string]bool{},
+		conditions:    map[string]map[string]bool{},
+		off:           map[string]bool{},
 		comments:      map[string]map[int]bool{},
 	}
 	for _, name := range names {
@@ -156,14 +166,19 @@ func (b *Block) Address() string {
 }
 
 func (m *Module) build() {
-	for _, b := range m.Blocks {
-		if b.Type == "locals" {
+	// An override file replaces a local, whichever file comes first by name.
+	for _, override := range []bool{false, true} {
+		for _, b := range m.Blocks {
+			if b.Type != "locals" || isOverrideFile(b.File) != override {
+				continue
+			}
 			for name, a := range b.Body.Attributes {
 				m.nodes["local."+name] = true
 				m.locals["local."+name] = a.Expr
 			}
-			continue
 		}
+	}
+	for _, b := range m.Blocks {
 		if addr := b.Address(); addr != "" {
 			m.nodes[addr] = true
 		}
@@ -292,53 +307,125 @@ func copySet(s map[string]bool) map[string]bool {
 
 // conditionRefs returns the references an expression decides on: everything in a condition
 // (cond true), and, in a value, the conditions of its conditionals, following locals.
-func (m *Module) conditionRefs(expr hclsyntax.Expression, cond bool, seen map[string]bool) map[string]bool {
+func (m *Module) conditionRefs(expr hclsyntax.Expression, cond bool) map[string]bool {
 	out := map[string]bool{}
 	if cond {
-		for r := range m.Closure(expr) {
-			out[r] = true
-		}
-		return out
+		return copySet(m.switchRefs(expr))
 	}
 	switch e := unparen(expr).(type) {
 	case *hclsyntax.ConditionalExpr:
 		// A condition is a switch only if a branch is empty; otherwise it picks a size.
 		if m.emptyValue(e.TrueResult, nil) || m.emptyValue(e.FalseResult, nil) {
-			for r := range m.conditionRefs(e.Condition, true, seen) {
+			for r := range m.conditionRefs(e.Condition, true) {
 				out[r] = true
 			}
 		}
 		for _, x := range []hclsyntax.Expression{e.TrueResult, e.FalseResult} {
-			for r := range m.conditionRefs(x, false, seen) {
+			for r := range m.conditionRefs(x, false) {
 				out[r] = true
 			}
 		}
 	case *hclsyntax.ForExpr:
-		// An if filter that does not look at the element is on or off for all of them: a
-		// switch. One that reads the element (k == "base" || ...) may always keep some.
-		if e.CondExpr != nil && !readsAny(e.CondExpr, e.KeyVar, e.ValVar) {
-			for r := range m.conditionRefs(e.CondExpr, true, seen) {
+		// A part of an if filter that does not look at the element is on or off for all of
+		// them: a switch. One that reads the element (k == "base" || ...) may always keep some.
+		for _, c := range conjuncts(e.CondExpr) {
+			if readsAny(c, e.KeyVar, e.ValVar) {
+				continue
+			}
+			for r := range m.conditionRefs(c, true) {
 				out[r] = true
 			}
 		}
 	case *hclsyntax.ScopeTraversalExpr:
-		if e.Traversal.RootName() != "local" || len(e.Traversal) < 2 {
+		key := referenceAddr(e.Traversal)
+		le, ok := m.locals[key]
+		if !ok {
 			break
 		}
-		attr, ok := e.Traversal[1].(hcl.TraverseAttr)
-		key := "local." + attr.Name
-		if !ok || seen[key] {
-			break
+		if done, ok := m.conditions[key]; ok {
+			return copySet(done)
 		}
-		if le, ok := m.locals[key]; ok {
-			next := copySet(seen)
-			next[key] = true
-			for r := range m.conditionRefs(le, false, next) {
-				out[r] = true
-			}
-		}
+		m.conditions[key] = nil // ends cycles
+		m.conditions[key] = m.conditionRefs(le, false)
+		return copySet(m.conditions[key])
 	}
 	return out
+}
+
+// switchRefs returns the references that can turn a condition off, following locals. In
+// var.create || x, x cannot: the condition holds whenever the module is on.
+func (m *Module) switchRefs(expr hclsyntax.Expression) map[string]bool {
+	if m.onWithCreate(expr) {
+		return map[string]bool{"variable.create": true}
+	}
+	switch e := unparen(expr).(type) {
+	case *hclsyntax.BinaryOpExpr:
+		if e.Op != hclsyntax.OpLogicalAnd && e.Op != hclsyntax.OpLogicalOr {
+			break
+		}
+		out := copySet(m.switchRefs(e.LHS))
+		for r := range m.switchRefs(e.RHS) {
+			out[r] = true
+		}
+		return out
+	case *hclsyntax.ScopeTraversalExpr:
+		key := referenceAddr(e.Traversal)
+		le, ok := m.locals[key]
+		if !ok || len(e.Traversal) != 2 {
+			break
+		}
+		if done, ok := m.switches[key]; ok {
+			return done
+		}
+		m.switches[key] = nil // ends cycles
+		m.switches[key] = m.switchRefs(le)
+		return m.switches[key]
+	}
+	return m.Closure(expr)
+}
+
+// onWithCreate reports whether a condition always holds when var.create is true: var.create
+// itself, an || with such a side, or an && of two, directly or through locals.
+func (m *Module) onWithCreate(expr hclsyntax.Expression) bool {
+	switch e := unparen(expr).(type) {
+	case *hclsyntax.BinaryOpExpr:
+		switch e.Op {
+		case hclsyntax.OpLogicalOr:
+			return m.onWithCreate(e.LHS) || m.onWithCreate(e.RHS)
+		case hclsyntax.OpLogicalAnd:
+			return m.onWithCreate(e.LHS) && m.onWithCreate(e.RHS)
+		}
+	case *hclsyntax.ScopeTraversalExpr:
+		if len(e.Traversal) != 2 {
+			return false
+		}
+		if attr, ok := e.Traversal[1].(hcl.TraverseAttr); ok && e.Traversal.RootName() == "var" {
+			return attr.Name == "create"
+		}
+		key := referenceAddr(e.Traversal)
+		le, ok := m.locals[key]
+		if !ok {
+			return false
+		}
+		if done, ok := m.createOn[key]; ok {
+			return done
+		}
+		m.createOn[key] = false // ends cycles
+		m.createOn[key] = m.onWithCreate(le)
+		return m.createOn[key]
+	}
+	return false
+}
+
+// conjuncts splits a condition at its top-level && operators. A nil condition has none.
+func conjuncts(expr hclsyntax.Expression) []hclsyntax.Expression {
+	if expr == nil {
+		return nil
+	}
+	if e, ok := unparen(expr).(*hclsyntax.BinaryOpExpr); ok && e.Op == hclsyntax.OpLogicalAnd {
+		return append(conjuncts(e.LHS), conjuncts(e.RHS)...)
+	}
+	return []hclsyntax.Expression{expr}
 }
 
 // emptyValue is isEmpty that also follows locals.
@@ -412,24 +499,24 @@ func (m *Module) Closure(expr hcl.Expression) map[string]bool {
 // OffWhen reports whether expr is false, zero, or empty whenever var.<switch> is false.
 // It understands parentheses, &&, ||, conditionals with an empty false branch, and locals;
 // anything else counts as not gated.
-func (m *Module) OffWhen(expr hcl.Expression, switchVar string, seen map[string]bool) bool {
+func (m *Module) OffWhen(expr hcl.Expression, switchVar string) bool {
 	if isEmpty(expr) {
 		return true
 	}
 	switch e := expr.(type) {
 	case *hclsyntax.ParenthesesExpr:
-		return m.OffWhen(e.Expression, switchVar, seen)
+		return m.OffWhen(e.Expression, switchVar)
 	case *hclsyntax.ConditionalExpr:
-		if m.OffWhen(e.Condition, switchVar, seen) && isEmpty(e.FalseResult) {
+		if m.OffWhen(e.Condition, switchVar) && isEmpty(e.FalseResult) {
 			return true
 		}
-		return m.OffWhen(e.TrueResult, switchVar, seen) && m.OffWhen(e.FalseResult, switchVar, seen)
+		return m.OffWhen(e.TrueResult, switchVar) && m.OffWhen(e.FalseResult, switchVar)
 	case *hclsyntax.BinaryOpExpr:
 		switch e.Op {
 		case hclsyntax.OpLogicalAnd:
-			return m.OffWhen(e.LHS, switchVar, seen) || m.OffWhen(e.RHS, switchVar, seen)
+			return m.OffWhen(e.LHS, switchVar) || m.OffWhen(e.RHS, switchVar)
 		case hclsyntax.OpLogicalOr:
-			return m.OffWhen(e.LHS, switchVar, seen) && m.OffWhen(e.RHS, switchVar, seen)
+			return m.OffWhen(e.LHS, switchVar) && m.OffWhen(e.RHS, switchVar)
 		}
 	case *hclsyntax.ScopeTraversalExpr:
 		t := e.Traversal
@@ -445,14 +532,17 @@ func (m *Module) OffWhen(expr hcl.Expression, switchVar string, seen map[string]
 			return attr.Name == switchVar
 		case "local":
 			key := "local." + attr.Name
-			if seen[key] {
+			le, ok := m.locals[key]
+			if !ok {
 				return false
 			}
-			if le, ok := m.locals[key]; ok {
-				next := copySet(seen)
-				next[key] = true
-				return m.OffWhen(le, switchVar, next)
+			cached := switchVar + " " + key
+			if done, ok := m.off[cached]; ok {
+				return done
 			}
+			m.off[cached] = false // ends cycles
+			m.off[cached] = m.OffWhen(le, switchVar)
+			return m.off[cached]
 		}
 	}
 	return false

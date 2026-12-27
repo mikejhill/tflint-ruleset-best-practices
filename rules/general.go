@@ -133,13 +133,21 @@ func countIsLength(expr hclsyntax.Expression) bool {
 	case *hclsyntax.FunctionCallExpr:
 		switch e.Name {
 		case "length":
-			return true
-		case "can":
+			return !fixedLength(e)
+		case "can", "signum":
 			return false
 		case "try", "coalesce":
-			// The first argument that succeeds (try) or is not null (coalesce) is the value;
-			// later arguments are fallbacks.
-			return len(e.Args) > 0 && countIsLength(e.Args[0])
+			// The first argument that succeeds (try) or is not null (coalesce) is the value,
+			// so arguments after one that always has a value are never used.
+			for _, a := range e.Args {
+				if countIsLength(a) {
+					return true
+				}
+				if alwaysSet(a) {
+					return false
+				}
+			}
+			return false
 		case "min":
 			// min(1, length(x)) creates at most one instance: a toggle.
 			for _, a := range e.Args {
@@ -162,6 +170,41 @@ func countIsLength(expr hclsyntax.Expression) bool {
 		case hclsyntax.OpAdd, hclsyntax.OpSubtract, hclsyntax.OpMultiply, hclsyntax.OpDivide, hclsyntax.OpModulo:
 			return countIsLength(e.LHS) || countIsLength(e.RHS)
 		}
+	}
+	return false
+}
+
+// alwaysSet reports whether an argument of try() or coalesce() ends the search for a value: a
+// number written out, or a plain variable or local. Those may be null in coalesce(), but the
+// fallback is then a default size, not the usual one.
+func alwaysSet(expr hclsyntax.Expression) bool {
+	switch e := unparen(expr).(type) {
+	case *hclsyntax.LiteralValueExpr:
+		return !e.Val.IsNull()
+	case *hclsyntax.ScopeTraversalExpr:
+		root := e.Traversal.RootName()
+		return len(e.Traversal) == 2 && (root == "var" || root == "local")
+	}
+	return false
+}
+
+// fixedLength reports whether a length() call measures a list written out in place, or a map
+// whose keys are all constants (computed keys may collide). length(list...) passes the list's
+// elements as arguments, so it measures something else.
+func fixedLength(call *hclsyntax.FunctionCallExpr) bool {
+	if len(call.Args) != 1 || call.ExpandFinal {
+		return false
+	}
+	switch e := unparen(call.Args[0]).(type) {
+	case *hclsyntax.TupleConsExpr:
+		return true
+	case *hclsyntax.ObjectConsExpr:
+		for _, item := range e.Items {
+			if v, diags := item.KeyExpr.Value(nil); diags.HasErrors() || !v.IsKnown() {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }
