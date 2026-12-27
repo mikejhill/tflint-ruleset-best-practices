@@ -45,6 +45,7 @@ func TestSecretDataSource(t *testing.T) {
 		{"secret", `data "aws_secretsmanager_secret_version" "db" { secret_id = "db" }`, 1},
 		{"in a check", "check \"c\" {\n  data \"azurerm_key_vault_secret\" \"db\" {}\n}", 1},
 		{"decrypted parameter", "data \"aws_ssm_parameter\" \"p\" {\n  name = \"p\"\n  with_decryption = true\n}", 1},
+		{"published parameter in a template", "data \"aws_ssm_parameter\" \"p\" {\n  name = \"/aws/service/eks/${var.v}/id\"\n  with_decryption = true\n}", 0},
 		{"published parameter", "data \"aws_ssm_parameter\" \"p\" {\n  name = \"/aws/service/x\"\n  with_decryption = true\n}", 0},
 		{"plain parameter", `data "aws_ssm_parameter" "p" { name = "p" }`, 0},
 		{"metadata only", `data "aws_secretsmanager_secret" "db" { name = "db" }`, 0},
@@ -156,6 +157,32 @@ resource "x_y" "x" {
 		{"loop variable named local", "locals {\n  at = timestamp()\n}\nresource \"x_y\" \"x\" { b = [for local in var.x : local.at] }", 0},
 		{"quoted ignore", "resource \"x_y\" \"x\" {\n  b = uuid()\n  lifecycle {\n    ignore_changes = [\"b\"]\n  }\n}", 0},
 		{"versioned store", "resource \"terraform_data\" \"x\" {\n  store {\n    input = uuid()\n    version = 1\n  }\n}", 0},
+		{"unversioned store", "resource \"terraform_data\" \"x\" {\n  store {\n    input = uuid()\n  }\n}", 1},
+		{"fallback after an empty string", "locals {\n  n = \"\"\n}\nresource \"x_y\" \"x\" { b = coalesce(local.n, uuid()) }", 1},
+		{"replaced by a local in merge", `
+locals {
+  defaults  = { at = timestamp() }
+  overrides = { at = "2024-01-01" }
+}
+resource "x_y" "x" { tags = merge(local.defaults, local.overrides) }
+`, 0},
+		{"switched off by a local", `
+locals {
+  on = false
+}
+resource "x_y" "x" {
+  count = local.on ? 1 : 0
+  b     = uuid()
+}
+`, 0},
+		{"declared optional attribute", `
+variable "config" {
+  type     = object({ id = optional(string) })
+  nullable = false
+}
+resource "x_y" "x" { b = try(var.config.id, uuid()) }
+`, 0},
+		{"undeclared attribute", "variable \"config\" { type = any }\nresource \"x_y\" \"x\" { b = try(var.config.id, uuid()) }", 1},
 		{"object key", `resource "x_y" "x" { b = { (uuid()) = "fixed" } }`, 1},
 		{"cyclic local", "locals {\n  a = local.a\n}\nresource \"x_y\" \"x\" { b = local.a }", 0},
 		{"stable", `resource "aws_s3_object" "x" { key = uuidv5("dns", "example.com") }`, 0},
@@ -249,6 +276,14 @@ module "part" {
 		{"after a test", value(`length(aws_iam_role.this) > 0 && aws_iam_role.this[0].arn != ""`), 0},
 		{"in a for over the resource", value(`[for r in aws_iam_role.this : aws_iam_role.this[0].arn]`), 0},
 		{"in a for over a variable", value(`[for r in var.x : aws_iam_role.this[0].arn]`), 1},
+		{"loop over what the count tests", `
+resource "aws_acm_certificate" "cert" {
+  count = length(var.domains) > 0 ? 1 : 0
+}
+output "records" {
+  value = [for d in var.domains : [for o in aws_acm_certificate.cert[0].options : o.name if o.domain == d]]
+}
+`, 0},
 		{"filtered for", value(`[for r in var.x : aws_iam_role.this[0].arn if var.create]`), 0},
 		{"collection of a for", value(`[for r in aws_iam_role.this[0].policies : r]`), 1},
 		{"constant local count", "locals {\n  on = true\n}\nresource \"x_y\" \"on\" { count = local.on ? 1 : 0 }\n" + value(`x_y.on[0].id`), 0},

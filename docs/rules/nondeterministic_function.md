@@ -25,6 +25,6 @@ Not reported:
 - Paths listed in `lifecycle.ignore_changes`.
 - `triggers_replace` of `terraform_data` and `triggers` of `null_resource`, where running every time may be the purpose.
 - A local's other attributes: `local.config.name` is fine when only `local.config.created` changes.
-- Values that cannot reach the result: a fallback after a constant in `try` or `coalesce`, a key that a later `merge` argument replaces, a branch that never runs, and objects with `count = 0`.
-- The `store` block of `terraform_data`, which changes only with its `version`.
+- Values that cannot reach the result: a fallback that `try` or `coalesce` can never reach, a key that a later `merge` argument replaces, a branch that never runs, and objects with `count = 0`.
+- The `store` block of `terraform_data` when it sets a `version`, which then decides when it changes.
 - Comparisons with the time, which give the same answer in almost every plan.

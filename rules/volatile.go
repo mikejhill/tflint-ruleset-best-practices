@@ -166,8 +166,14 @@ func (w *volatileWalk) call(e *hclsyntax.FunctionCallExpr, read, at []string, ex
 		// The first argument that has a value is the result.
 		for _, a := range e.Args {
 			w.value(a, read, at, exact)
-			if v, ok := w.m.constant(a); ok && (e.Name == "try" || !v.null()) {
+			if e.Name == "try" && w.m.alwaysSucceeds(a) {
 				return
+			}
+			// coalesce() passes over null and "".
+			if v, ok := w.m.constant(a); ok && e.Name == "coalesce" && !v.null() {
+				if s, isString := v.string(); !isString || s != "" {
+					return
+				}
 			}
 		}
 	case "tomap", "sensitive", "nonsensitive":
@@ -191,7 +197,7 @@ func (w *volatileWalk) merge(e *hclsyntax.FunctionCallExpr, read, at []string, e
 	defer func() { w.ignored = outer }()
 	for i := len(e.Args) - 1; i >= 0; i-- {
 		w.value(e.Args[i], read, at, exact)
-		obj, ok := unparen(e.Args[i]).(*hclsyntax.ObjectConsExpr)
+		obj, ok := w.m.resolve(e.Args[i]).(*hclsyntax.ObjectConsExpr)
 		if !ok {
 			continue
 		}

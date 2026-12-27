@@ -123,7 +123,7 @@ func (r *SecretDataSourceRule) Check(runner tflint.Runner) error {
 				continue
 			}
 			if name := b.Attr("name"); b.Labels[0] == "aws_ssm_parameter" && name != nil {
-				if s, ok := stringValue(name.Expr); ok && strings.HasPrefix(s, "/aws/service/") {
+				if strings.HasPrefix(m.literalPrefix(name.Expr), "/aws/service/") {
 					continue // published by AWS
 				}
 			}
@@ -260,7 +260,7 @@ func (r *NondeterministicFunctionRule) Check(runner tflint.Runner) error {
 			skip := map[string]bool{"lifecycle": true, "provisioner": true, "connection": true, "count": true, "for_each": true}
 			if trigger := runTriggers[b.Labels[0]]; b.Type == "resource" && trigger != "" {
 				skip[trigger] = true
-				skip["store"] = true // changes only with its version
+				skip["store"] = m.storeIsVersioned(b)
 			}
 			ignored, all := ignoredChanges(b)
 			if all {
@@ -281,6 +281,18 @@ func (r *NondeterministicFunctionRule) Check(runner tflint.Runner) error {
 		}
 		return nil
 	})
+}
+
+// storeIsVersioned reports whether a terraform_data store block sets a version, without which
+// every change of its input counts.
+func (m *Module) storeIsVersioned(b *Block) bool {
+	for _, nb := range b.Body.Blocks {
+		if a := nb.Body.Attributes["version"]; nb.Type == "store" && a != nil {
+			v, ok := m.constant(a.Expr)
+			return !ok || !v.null()
+		}
+	}
+	return false
 }
 
 // ignoredChanges returns the paths in a resource's lifecycle.ignore_changes, without list
@@ -623,6 +635,8 @@ type indexWalker struct {
 	// always are parts of a guard that run whatever it decides: a conditional's condition and
 	// the collection of a for expression.
 	always map[hclsyntax.Expression]bool
+	// loops holds what each enclosing for expression's collection refers to.
+	loops []map[string]bool
 }
 
 // isGuard reports whether an expression may handle a missing instance in it: try() and
@@ -662,6 +676,7 @@ func (w *indexWalker) Enter(n hclsyntax.Node) hcl.Diagnostics {
 	case *hclsyntax.ConditionalExpr:
 		w.always[e.Condition] = true
 	case *hclsyntax.ForExpr:
+		w.loops = append(w.loops, w.m.Closure(e.CollExpr))
 		if w.isGuard(e) {
 			w.always[e.CollExpr] = true
 		}
@@ -678,12 +693,23 @@ func (w *indexWalker) Enter(n hclsyntax.Node) hcl.Diagnostics {
 	if b == nil || !w.m.maybeZero(b.Attr("count")) {
 		return nil
 	}
+	// A loop over what the count depends on may run only when the instance exists.
+	for ref := range w.m.Closure(b.Attr("count").Expr) {
+		for _, over := range w.loops {
+			if over[ref] {
+				return nil
+			}
+		}
+	}
 	w.addr, w.rng = addr, t.SrcRange
 	return nil
 }
 
 // Exit implements hclsyntax.Walker.
 func (w *indexWalker) Exit(n hclsyntax.Node) hcl.Diagnostics {
+	if _, ok := n.(*hclsyntax.ForExpr); ok {
+		w.loops = w.loops[:len(w.loops)-1]
+	}
 	if w.isGuard(n) {
 		w.guards--
 	}
