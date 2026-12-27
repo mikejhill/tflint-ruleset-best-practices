@@ -72,9 +72,18 @@ func hasCeiling(constraint string) bool {
 
 // Check runs the rule.
 func (r *RootModuleVersionCeilingRule) Check(runner tflint.Runner) error {
-	return r.checkModule(runner, func(m *Module) error {
+	return r.checkMissing(runner, func(m *Module) error {
+		if m.JSON["terraform"] {
+			return nil // a JSON file may hold the upper bound
+		}
+		// Terraform applies every constraint in the module together, so one ceiling is enough.
+		bounded := map[string]bool{}
+		_ = versionConstraints(m, func(what, constraint string, _ hcl.Range) error {
+			bounded[what] = bounded[what] || hasCeiling(constraint)
+			return nil
+		})
 		return versionConstraints(m, func(what, constraint string, rng hcl.Range) error {
-			if hasCeiling(constraint) {
+			if bounded[what] {
 				return nil
 			}
 			return runner.EmitIssue(r, fmt.Sprintf("%s constraint %q admits the next major version; pin it with ~> in a "+
@@ -93,7 +102,7 @@ func NewRootModuleStateLockRule() *RootModuleStateLockRule {
 
 // Check runs the rule.
 func (r *RootModuleStateLockRule) Check(runner tflint.Runner) error {
-	return r.checkModule(runner, func(m *Module) error {
+	return r.checkMissing(runner, func(m *Module) error {
 		for _, b := range m.Blocks {
 			if b.Type != "terraform" {
 				continue
@@ -103,9 +112,8 @@ func (r *RootModuleStateLockRule) Check(runner tflint.Runner) error {
 					continue
 				}
 				s3 := &Block{Body: nb.Body}
-				lock := exprSource(s3, "use_lockfile")
 				// Without a bucket the block is partial: -backend-config may set the lock too.
-				if s3.Attr("bucket") == nil || s3.Attr("dynamodb_table") != nil || (lock != "" && lock != "false") {
+				if s3.Attr("bucket") == nil || !isUnset(s3.Attr("dynamodb_table")) || !isUnset(s3.Attr("use_lockfile")) {
 					continue
 				}
 				if err := runner.EmitIssue(r, "the S3 backend does not lock state, so two runs at once can corrupt it; "+

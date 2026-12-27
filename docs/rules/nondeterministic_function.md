@@ -18,4 +18,11 @@ These functions return a new value on every run, so every plan shows a change. R
 
 ## How to fix
 
-Use `time_static` or `random_uuid`, which keep their value in state, or pass the value in. Arguments listed in `lifecycle.ignore_changes`, and `terraform_data` and `null_resource` triggers, are not reported.
+Use `time_static` or `random_uuid`, which keep their value in state, or pass the value in.
+
+Not reported:
+
+- Paths listed in `lifecycle.ignore_changes`.
+- `triggers_replace` of `terraform_data` and `triggers` of `null_resource`, where running every time may be the purpose.
+- A local's other attributes: `local.config.name` is fine when only `local.config.created` changes.
+- Comparisons with the time, which give the same answer in almost every plan.

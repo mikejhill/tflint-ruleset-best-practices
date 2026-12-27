@@ -14,8 +14,8 @@ data "external" "git" { # issue
 
 ## Why
 
-The program runs on every plan and refresh, before anyone reviews it. It slows each run, and its result depends on what is installed on the machine.
+The program runs during planning, before anyone reviews the plan, or during apply when its inputs are not known earlier. It slows each run, and its result depends on what is installed on the machine.
 
 ## How to fix
 
-Use a data source from a provider, or compute the value in the pipeline and pass it as a variable.
+Use a data source from a provider, or compute the value in the pipeline and pass it as a variable. When neither works, suppress the finding with the reason.

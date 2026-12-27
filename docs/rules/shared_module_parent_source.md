@@ -18,4 +18,4 @@ The module can no longer be published, copied, or versioned alone, and it create
 
 ## How to fix
 
-Take what the other module provides as an input, and let the root configuration call both. Keep internal parts under `./modules`.
+Take what the other module provides as an input, and let the root configuration call both. Keep internal parts under `./modules`. If the modules are always released together from one repository and callers use its `//` subfolder sources, this works, and you can disable the rule.

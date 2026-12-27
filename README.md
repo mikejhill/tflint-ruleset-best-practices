@@ -35,7 +35,7 @@ Every rule is enabled with severity `error`. See [docs/rules](docs/rules/README.
 | [ignore_changes_all](docs/rules/ignore_changes_all.md) | all | `lifecycle { ignore_changes = all }` |
 | [provisioner](docs/rules/provisioner.md) | all | `provisioner` blocks |
 | [null_resource](docs/rules/null_resource.md) | all | `null_resource` and `null_data_source` |
-| [external_data_source](docs/rules/external_data_source.md) | all | `data "external"`, which runs a local program on every plan |
+| [external_data_source](docs/rules/external_data_source.md) | all | `data "external"`, which runs a local program during planning |
 | [shared_module_create_variable](docs/rules/shared_module_create_variable.md) | shared | Missing or loose `variable "create"` |
 | [shared_module_create_gate](docs/rules/shared_module_create_gate.md) | shared | Blocks that exist when `create = false` |
 | [shared_module_create_flag](docs/rules/shared_module_create_flag.md) | shared | `create_*` variables that switch nothing off |
@@ -106,6 +106,8 @@ plugin "aws" {
 }
 ```
 
+No rule repeats one of the Terraform ruleset. Related rules check different things: `terraform_typed_variables` asks for a type and `variable_type_any` for an exact one; `terraform_required_version` and `terraform_required_providers` ask for a constraint and `root_module_version_ceiling` for an upper bound.
+
 Pair TFLint with `terraform fmt -check -recursive`, `terraform validate`, `terraform test`, and a security scanner such as Trivy or Checkov.
 
 ## Configure
@@ -132,7 +134,8 @@ Suppress one finding where the exception is deliberate, and say why:
 
 - Rules analyze native syntax (`*.tf`). JSON configuration (`*.tf.json`) is only consulted so that rules reporting something missing (`variable "create"`, a backend) do not fire when JSON declares it.
 - TFLint does not pass OpenTofu `*.tofu` files to plugins. In a folder that has any, `depends_on_redundant` and the rules reporting something missing stay silent, because the effective configuration is unknown.
-- Override files (`*_override.tf`) are read as ordinary files, not merged.
+- Override files (`*_override.tf`) are merged into the blocks they override, as in Terraform. `depends_on_redundant` skips overridden objects instead.
+- Some rules reject valid Terraform on purpose, because a better way nearly always exists: `variable_type_any`, `provisioner`, `null_resource`, `external_data_source`, `ignore_changes_all`, `shared_module_parent_source`, and `shared_module_workspace`. For a real exception, add `# tflint-ignore: <rule> # <reason>`, or disable the rule.
 - Each module is analyzed alone. References stop at module boundaries. Scope globs match the module's own folder, also for child modules TFLint calls with `call_module_type`. Check child modules with `tflint --recursive --config "$(pwd)/.tflint.hcl"`, which runs every module folder with the scope globs resolved from where TFLint starts.
 
 ## Design

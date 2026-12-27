@@ -22,4 +22,4 @@ When the switch is off there is no instance 0, and the output fails the whole pl
 
 ## How to fix
 
-`value = try(aws_iam_role.this[0].arn, null)`, or `one(aws_iam_role.this[*].arn)`.
+`value = try(aws_iam_role.this[0].arn, null)`, or `one(aws_iam_role.this[*].arn)` when the count is never above 1.

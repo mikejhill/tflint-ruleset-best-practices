@@ -20,8 +20,17 @@ Terraform 1.4 and later include `terraform_data`, which does the same without an
 
 ```hcl
 resource "terraform_data" "deploy" {
-  triggers_replace = [var.app_version]
+  triggers_replace = { version = var.app_version }
 }
 ```
 
-Terraform 1.9+ can move the state: `moved { from = null_resource.deploy, to = terraform_data.deploy }`, written as a block with one argument per line.
+Terraform 1.9+ can move the state, so nothing runs again:
+
+```hcl
+moved {
+  from = null_resource.deploy
+  to   = terraform_data.deploy
+}
+```
+
+Keep `triggers_replace` the same map as `triggers`. A value of another shape replaces the resource and runs its provisioners again.

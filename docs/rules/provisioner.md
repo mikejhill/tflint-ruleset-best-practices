@@ -16,7 +16,7 @@ resource "aws_instance" "web" {
 
 ## Why
 
-A provisioner's effects appear in no plan and no state, so nobody can review them and Terraform cannot detect or repair drift. A failure taints the resource, and the next apply replaces it. HashiCorp calls provisioners a last resort.
+A provisioner's effects appear in no plan and no state, so nobody can review them and Terraform cannot detect or repair drift. When a create-time provisioner fails, Terraform taints the resource and the next apply replaces it, unless `on_failure = continue` hides the failure. HashiCorp calls provisioners a last resort.
 
 ## How to fix
 

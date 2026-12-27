@@ -22,7 +22,7 @@ func NewSharedModuleNullableVariableRule() *SharedModuleNullableVariableRule {
 
 // Check runs the rule.
 func (r *SharedModuleNullableVariableRule) Check(runner tflint.Runner) error {
-	return r.checkModule(runner, func(m *Module) error {
+	return r.checkMissing(runner, func(m *Module) error {
 		for _, b := range m.Blocks {
 			// shared_module_create_variable already covers "create".
 			if b.Type != "variable" || len(b.Labels) != 1 || b.Labels[0] == "create" || b.Attr("nullable") != nil {
@@ -32,7 +32,7 @@ func (r *SharedModuleNullableVariableRule) Check(runner tflint.Runner) error {
 			if d == nil {
 				continue
 			}
-			if lit, ok := unparen(d.Expr).(*hclsyntax.LiteralValueExpr); ok && lit.Val.IsNull() {
+			if v, ok := constant(d.Expr); ok && v.null() {
 				continue
 			}
 			if err := runner.EmitIssue(r, fmt.Sprintf("variable %q has a default, but a caller that passes null gets null "+
@@ -44,8 +44,7 @@ func (r *SharedModuleNullableVariableRule) Check(runner tflint.Runner) error {
 	})
 }
 
-// SharedModuleOutputObjectRule reports outputs that expose a whole resource, data source, or
-// module.
+// SharedModuleOutputObjectRule reports outputs that expose a whole resource or data source.
 type SharedModuleOutputObjectRule struct{ base }
 
 // NewSharedModuleOutputObjectRule returns the rule.
@@ -61,6 +60,9 @@ func (r *SharedModuleOutputObjectRule) Check(runner tflint.Runner) error {
 			if b.Type != "output" || len(b.Labels) != 1 || a == nil {
 				continue
 			}
+			if t := b.Attr("type"); t != nil && !readsAny(t.Expr, "any") {
+				continue // a declared type keeps only the attributes it names
+			}
 			addr := m.wholeObject(a.Expr)
 			if addr == "" {
 				continue
@@ -74,11 +76,12 @@ func (r *SharedModuleOutputObjectRule) Check(runner tflint.Runner) error {
 	})
 }
 
-// wholeObject returns the address of the object that expr passes on whole, or "".
+// wholeObject returns the address of the provider object that expr passes on whole, or "". A
+// module call is not one: its attributes are the outputs someone chose.
 func (m *Module) wholeObject(expr hclsyntax.Expression) string {
 	switch e := unparen(expr).(type) {
 	case *hclsyntax.ScopeTraversalExpr:
-		if addr, _, rest, ok := objectRef(e.Traversal); ok && len(rest) == 0 && m.block(addr) != nil {
+		if addr, _, rest, ok := objectRef(e.Traversal); ok && len(rest) == 0 && m.block(addr) != nil && m.block(addr).Type != "module" {
 			return addr
 		}
 	case *hclsyntax.SplatExpr:
@@ -91,10 +94,11 @@ func (m *Module) wholeObject(expr hclsyntax.Expression) string {
 			return m.wholeObject(e.CollExpr)
 		}
 	case *hclsyntax.ConditionalExpr:
-		if a := m.wholeObject(e.TrueResult); a != "" {
-			return a
+		for _, x := range live(e) {
+			if a := m.wholeObject(x); a != "" {
+				return a
+			}
 		}
-		return m.wholeObject(e.FalseResult)
 	case *hclsyntax.FunctionCallExpr:
 		switch e.Name {
 		case "try", "one", "coalesce":
@@ -178,6 +182,23 @@ func (r *SharedModuleEnvironmentSwitchRule) Check(runner tflint.Runner) error {
 	})
 }
 
+// environmentNames are the usual names of environments, and stages whose variable may mean
+// something else, such as a build stage.
+var environmentNames = map[string]bool{"prod": true, "production": true, "prd": true, "live": true, "staging": true,
+	"stage": true, "stg": true, "preprod": true, "dev": true, "development": true, "test": true, "qa": true, "uat": true,
+	"sandbox": true}
+
+// namesEnvironment reports whether name is a constant environment name and v an environment
+// variable. An empty name only tests whether the variable is set.
+func namesEnvironment(name, v hclsyntax.Expression) bool {
+	s, ok := stringValue(name)
+	if !ok || s == "" || !isEnvironmentVar(v) {
+		return false
+	}
+	t := unparen(v).(*hclsyntax.ScopeTraversalExpr)
+	return attrNames(t.Traversal[1:])[0] != "stage" || environmentNames[strings.ToLower(s)]
+}
+
 // environmentTests returns the places where expr compares an environment variable with a
 // constant, or looks it up in a constant list.
 func environmentTests(expr hclsyntax.Expression) []hcl.Range {
@@ -188,14 +209,22 @@ func environmentTests(expr hclsyntax.Expression) []hcl.Range {
 			if e.Op != hclsyntax.OpEqual && e.Op != hclsyntax.OpNotEqual {
 				return nil
 			}
-			_, left := stringValue(e.LHS)
-			_, right := stringValue(e.RHS)
-			if (left && isEnvironmentVar(e.RHS)) || (right && isEnvironmentVar(e.LHS)) {
+			if namesEnvironment(e.LHS, e.RHS) || namesEnvironment(e.RHS, e.LHS) {
 				out = append(out, e.SrcRange)
 			}
 		case *hclsyntax.FunctionCallExpr:
-			if e.Name == "contains" && len(e.Args) == 2 && len(e.Args[0].Variables()) == 0 && isEnvironmentVar(e.Args[1]) {
-				out = append(out, e.Range())
+			if e.Name != "contains" || len(e.Args) != 2 {
+				return nil
+			}
+			list, ok := unparen(e.Args[0]).(*hclsyntax.TupleConsExpr)
+			if !ok {
+				return nil
+			}
+			for _, x := range list.Exprs {
+				if namesEnvironment(x, e.Args[1]) {
+					out = append(out, e.Range())
+					break
+				}
 			}
 		}
 		return nil

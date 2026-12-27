@@ -36,18 +36,46 @@ func namesSecret(name string) bool {
 	return false
 }
 
+// notSecret are the names of paging markers and switches, which hold no secret.
+func notSecret(b *Block) bool {
+	name := strings.ToLower(b.Labels[0])
+	for _, s := range []string{"pagination_token", "page_token", "next_token", "continuation_token"} {
+		if strings.HasSuffix(name, s) {
+			return true
+		}
+	}
+	if b.Attr("type") != nil {
+		return false
+	}
+	for _, p := range []string{"create_", "enable_", "use_"} {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	d := b.Attr("default")
+	if d == nil {
+		return false
+	}
+	// An untyped variable has the type of its default.
+	v, ok := constant(d.Expr)
+	if !ok || v.null() {
+		return false
+	}
+	_, isString := v.string()
+	return !isString
+}
+
 // Check runs the rule.
 func (r *SecretVariableNotSensitiveRule) Check(runner tflint.Runner) error {
-	return r.checkModule(runner, func(m *Module) error {
+	return r.checkMissing(runner, func(m *Module) error {
 		for _, b := range m.Blocks {
-			if b.Type != "variable" || len(b.Labels) != 1 || !namesSecret(b.Labels[0]) {
+			if b.Type != "variable" || len(b.Labels) != 1 || !namesSecret(b.Labels[0]) || notSecret(b) {
 				continue
 			}
 			if t := exprSource(b, "type"); t != "" && t != "string" {
 				continue
 			}
-			unset := func(arg string) bool { v := exprSource(b, arg); return v == "" || v == "false" }
-			if !unset("sensitive") || !unset("ephemeral") {
+			if !isUnset(b.Attr("sensitive")) || !isUnset(b.Attr("ephemeral")) {
 				continue
 			}
 			if err := runner.EmitIssue(r, fmt.Sprintf("variable %q names a secret but is not marked, so plans print it; "+
@@ -93,6 +121,9 @@ func (r *SecretDataSourceRule) Check(runner tflint.Runner) error {
 			// Most SSM parameters are plain configuration, so report only a stated decryption.
 			if b.Labels[0] == "aws_ssm_parameter" && exprSource(b, "with_decryption") != "true" {
 				continue
+			}
+			if exprSource(b, "fetch_secret_data") == "false" {
+				continue // Google: reads the version's metadata only
 			}
 			if err := runner.EmitIssue(r, fmt.Sprintf("data.%s.%s stores the secret it reads in state; read it with "+
 				"ephemeral %q and pass it to a write-only argument or a provider", b.Labels[0], b.Labels[1], b.Labels[0]),
@@ -188,7 +219,7 @@ func (r *IgnoreChangesAllRule) Check(runner tflint.Runner) error {
 					continue
 				}
 				if err := runner.EmitIssue(r, fmt.Sprintf("%s ignores every change, so edits to its configuration are never "+
-					"applied and drift is never shown; list only the arguments another system manages", b.Address()),
+					"applied; list only the arguments another system manages", b.Address()),
 					a.SrcRange); err != nil {
 					return err
 				}
@@ -208,48 +239,37 @@ func NewNondeterministicFunctionRule() *NondeterministicFunctionRule {
 
 var nondeterministic = map[string]bool{"timestamp": true, "plantimestamp": true, "uuid": true, "bcrypt": true}
 
-// runTriggers are resources whose arguments may change on every run on purpose.
-var runTriggers = map[string]bool{"terraform_data": true, "null_resource": true}
+// runTriggers are the arguments that rerun something when they change, so a new value on
+// every run may be the purpose.
+var runTriggers = map[string]string{"terraform_data": "triggers_replace", "null_resource": "triggers"}
 
 // Check runs the rule.
 func (r *NondeterministicFunctionRule) Check(runner tflint.Runner) error {
-	skip := map[string]bool{"lifecycle": true, "provisioner": true, "connection": true}
 	return r.checkModule(runner, func(m *Module) error {
 		reported := map[hcl.Range]bool{}
-		report := func(expr hclsyntax.Expression, addr string) error {
-			for _, c := range calls(expr, nondeterministic) {
-				if reported[c.Range()] {
-					continue
-				}
-				reported[c.Range()] = true
-				if err := runner.EmitIssue(r, fmt.Sprintf("%s() returns a new value on every run, so %s changes in every "+
-					"plan; use time_static, random_uuid, or a value passed in", c.Name, addr), c.Range()); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
 		for _, b := range m.Blocks {
-			if (b.Type != "resource" && b.Type != "module") || len(b.Labels) == 0 || runTriggers[b.Labels[0]] {
+			if (b.Type != "resource" && b.Type != "module") || len(b.Labels) == 0 {
 				continue
+			}
+			// Arguments Terraform reads itself are not part of the object.
+			skip := map[string]bool{"lifecycle": true, "provisioner": true, "connection": true, "count": true, "for_each": true}
+			if trigger := runTriggers[b.Labels[0]]; b.Type == "resource" && trigger != "" {
+				skip[trigger] = true
 			}
 			ignored, all := ignoredChanges(b)
 			if all {
 				continue
 			}
-			for _, a := range attrsIn(b.Body, skip) {
-				if ignored[a.Name] {
+			w := &volatileWalk{m: m, ignored: ignored, seen: map[string]bool{}}
+			w.body(b.Body, nil, skip)
+			for _, c := range w.found {
+				if reported[c.Range()] {
 					continue
 				}
-				if err := report(a.Expr, b.Address()); err != nil {
+				reported[c.Range()] = true
+				if err := runner.EmitIssue(r, fmt.Sprintf("%s() returns a new value on every run, so %s changes in every "+
+					"plan; use time_static, random_uuid, or a value passed in", c.Name, b.Address()), c.Range()); err != nil {
 					return err
-				}
-				for _, ref := range sortedKeys(m.Closure(a.Expr)) {
-					if le, ok := m.locals[ref]; ok {
-						if err := report(le, b.Address()); err != nil {
-							return err
-						}
-					}
 				}
 			}
 		}
@@ -257,25 +277,26 @@ func (r *NondeterministicFunctionRule) Check(runner tflint.Runner) error {
 	})
 }
 
-// ignoredChanges returns the top-level names in a resource's lifecycle.ignore_changes, and
-// whether it is "all". An ignored nested block or map ignores the argument names inside it
-// only through its own name, which is enough for the common tags case.
-func ignoredChanges(b *Block) (map[string]bool, bool) {
-	out := map[string]bool{}
+// ignoredChanges returns the paths in a resource's lifecycle.ignore_changes, without list
+// numbers, and whether it is "all".
+func ignoredChanges(b *Block) ([][]string, bool) {
+	var out [][]string
 	for _, nb := range b.Body.Blocks {
 		a := nb.Body.Attributes["ignore_changes"]
 		if nb.Type != "lifecycle" || a == nil {
 			continue
 		}
 		if hcl.ExprAsKeyword(a.Expr) == "all" {
-			return out, true
+			return nil, true
 		}
 		exprs, _ := hcl.ExprList(a.Expr)
 		for _, e := range exprs {
-			if tr, diags := hcl.RelTraversalForExpr(e); !diags.HasErrors() && len(tr) > 0 {
-				if s, ok := tr[0].(hcl.TraverseAttr); ok {
-					out[s.Name] = true
-				}
+			tr, diags := hcl.RelTraversalForExpr(e)
+			if diags.HasErrors() {
+				continue
+			}
+			if path, ok := pathNames(tr); ok && len(path) > 0 {
+				out = append(out, path)
 			}
 		}
 	}
@@ -297,8 +318,8 @@ func (r *ExternalDataSourceRule) Check(runner tflint.Runner) error {
 			if b.Type != "data" || len(b.Labels) != 2 || b.Labels[0] != "external" {
 				continue
 			}
-			if err := runner.EmitIssue(r, fmt.Sprintf("%s runs a local program on every plan, which is slow, depends on "+
-				"the machine, and runs before anyone reviews the plan; use a provider data source or pass the value in",
+			if err := runner.EmitIssue(r, fmt.Sprintf("%s runs a local program during planning, which is slow, depends on "+
+				"the machine, and happens before anyone reviews the plan; use a provider data source or pass the value in",
 				b.Address()), b.Def); err != nil {
 				return err
 			}
@@ -371,10 +392,11 @@ func (r *ForEachUnknownKeyRule) Check(runner tflint.Runner) error {
 func (m *Module) unknownKey(expr hclsyntax.Expression) string {
 	switch e := unparen(expr).(type) {
 	case *hclsyntax.ConditionalExpr:
-		if a := m.unknownKey(e.TrueResult); a != "" {
-			return a
+		for _, x := range live(e) {
+			if a := m.unknownKey(x); a != "" {
+				return a
+			}
 		}
-		return m.unknownKey(e.FalseResult)
 	case *hclsyntax.FunctionCallExpr:
 		switch e.Name {
 		case "toset":
@@ -396,7 +418,7 @@ func (m *Module) unknownKey(expr hclsyntax.Expression) string {
 		for _, item := range e.Items {
 			key := item.KeyExpr
 			if k, ok := key.(*hclsyntax.ObjectConsKeyExpr); ok {
-				if !k.ForceNonLiteral {
+				if !k.ForceNonLiteral && hcl.ExprAsKeyword(k.Wrapped) != "" {
 					continue
 				}
 				key = k.Wrapped
@@ -438,7 +460,7 @@ func (m *Module) unknownElement(expr hclsyntax.Expression) string {
 		if src == "" || !ok || len(each.Traversal) != 1 {
 			return ""
 		}
-		if s, ok := each.Traversal[0].(hcl.TraverseAttr); ok && computedAttrs[s.Name] {
+		if s, ok := each.Traversal[0].(hcl.TraverseAttr); ok && m.isComputed(src, s.Name) {
 			return src + "." + s.Name
 		}
 	case *hclsyntax.ForExpr:
@@ -446,10 +468,11 @@ func (m *Module) unknownElement(expr hclsyntax.Expression) string {
 			return m.computed(e.ValExpr, e.ValVar, m.collection(e.CollExpr))
 		}
 	case *hclsyntax.ConditionalExpr:
-		if a := m.unknownElement(e.TrueResult); a != "" {
-			return a
+		for _, x := range live(e) {
+			if a := m.unknownElement(x); a != "" {
+				return a
+			}
 		}
-		return m.unknownElement(e.FalseResult)
 	case *hclsyntax.FunctionCallExpr:
 		switch e.Name {
 		case "toset", "tolist", "concat", "compact", "distinct", "flatten", "sort", "setunion":
@@ -479,8 +502,8 @@ func (m *Module) collection(expr hclsyntax.Expression) string {
 	if !ok {
 		return ""
 	}
-	addr, first, rest, ok := objectRef(t.Traversal)
-	if !ok || first || len(rest) != 0 || !m.isResource(addr) {
+	addr, inst, rest, ok := objectRef(t.Traversal)
+	if !ok || inst != wholeObject || len(rest) != 0 || !m.isResource(addr) {
 		return ""
 	}
 	return addr
@@ -503,21 +526,37 @@ func (m *Module) computed(expr hclsyntax.Expression, elem, collection string) st
 		tr := e.Traversal
 		if elem != "" && tr.RootName() == elem {
 			if len(tr) == 2 && collection != "" {
-				if s, ok := tr[1].(hcl.TraverseAttr); ok && computedAttrs[s.Name] {
+				if s, ok := tr[1].(hcl.TraverseAttr); ok && m.isComputed(collection, s.Name) {
 					return collection + "." + s.Name
 				}
 			}
 			return ""
 		}
+		if key, le, ok := m.localTarget(e); ok {
+			cached := "value " + key
+			if done, ok := m.unknown[cached]; ok {
+				return done
+			}
+			m.unknown[cached] = "" // ends cycles
+			m.unknown[cached] = m.computed(le, "", "")
+			return m.unknown[cached]
+		}
 		addr, _, rest, ok := objectRef(tr)
 		if !ok || len(rest) != 1 || !m.isResource(addr) {
 			return ""
 		}
-		if s, ok := rest[0].(hcl.TraverseAttr); ok && computedAttrs[s.Name] {
+		if s, ok := rest[0].(hcl.TraverseAttr); ok && m.isComputed(addr, s.Name) {
 			return addr + "." + s.Name
 		}
 	}
 	return ""
+}
+
+// isComputed reports whether the provider assigns an attribute of a resource: it is an id or
+// arn that the configuration does not set.
+func (m *Module) isComputed(addr, name string) bool {
+	b := m.block(addr)
+	return computedAttrs[name] && b != nil && b.Attr(name) == nil
 }
 
 func (m *Module) isResource(addr string) bool {
@@ -541,7 +580,7 @@ func (r *OutputUnguardedIndexRule) Check(runner tflint.Runner) error {
 			if b.Type != "output" || len(b.Labels) != 1 || a == nil {
 				continue
 			}
-			w := &indexWalker{m: m}
+			w := &indexWalker{m: m, conditions: map[hclsyntax.Expression]bool{}}
 			_ = hclsyntax.Walk(a.Expr, w)
 			if w.addr == "" {
 				continue
@@ -555,36 +594,54 @@ func (r *OutputUnguardedIndexRule) Check(runner tflint.Runner) error {
 	})
 }
 
-// indexWalker finds the first [0] reference to a switchable object outside try(), can(), and
-// conditionals, any of which may already handle the missing instance.
+// indexWalker finds the first [0] reference to a switchable object that nothing may guard.
 type indexWalker struct {
 	m      *Module
 	guards int
 	addr   string
 	rng    hcl.Range
+	// conditions are the conditions of conditionals, which run whatever they decide.
+	conditions map[hclsyntax.Expression]bool
 }
 
-func isGuard(n hclsyntax.Node) bool {
+// isGuard reports whether an expression may handle a missing instance in it: try() and
+// can(), the branches of a conditional, the right side of && and ||, which may not run, and
+// a for expression over objects of the module, which may have no elements to run for.
+func (w *indexWalker) isGuard(n hclsyntax.Node) bool {
 	switch e := n.(type) {
 	case *hclsyntax.ConditionalExpr:
 		return true
 	case *hclsyntax.FunctionCallExpr:
 		return e.Name == "try" || e.Name == "can"
+	case *hclsyntax.BinaryOpExpr:
+		return e.Op == hclsyntax.OpLogicalAnd || e.Op == hclsyntax.OpLogicalOr
+	case *hclsyntax.ForExpr:
+		for ref := range w.m.Closure(e.CollExpr) {
+			if w.m.block(ref) != nil {
+				return true
+			}
+		}
 	}
 	return false
 }
 
 // Enter implements hclsyntax.Walker.
 func (w *indexWalker) Enter(n hclsyntax.Node) hcl.Diagnostics {
-	if isGuard(n) {
+	if x, ok := n.(hclsyntax.Expression); ok && w.conditions[x] {
+		w.guards--
+	}
+	if w.isGuard(n) {
 		w.guards++
+	}
+	if c, ok := n.(*hclsyntax.ConditionalExpr); ok {
+		w.conditions[c.Condition] = true
 	}
 	t, ok := n.(*hclsyntax.ScopeTraversalExpr)
 	if !ok || w.guards > 0 || w.addr != "" {
 		return nil
 	}
-	addr, first, _, ok := objectRef(t.Traversal)
-	if !ok || !first {
+	addr, inst, _, ok := objectRef(t.Traversal)
+	if !ok || inst != firstInstance {
 		return nil
 	}
 	b := w.m.block(addr)
@@ -597,8 +654,11 @@ func (w *indexWalker) Enter(n hclsyntax.Node) hcl.Diagnostics {
 
 // Exit implements hclsyntax.Walker.
 func (w *indexWalker) Exit(n hclsyntax.Node) hcl.Diagnostics {
-	if isGuard(n) {
+	if w.isGuard(n) {
 		w.guards--
+	}
+	if x, ok := n.(hclsyntax.Expression); ok && w.conditions[x] {
+		w.guards++
 	}
 	return nil
 }
@@ -619,7 +679,15 @@ func (m *Module) maybeZero(count *hclsyntax.Attribute) bool {
 		expr = le
 	}
 	c, ok := unparen(expr).(*hclsyntax.ConditionalExpr)
-	return ok && (m.emptyValue(c.TrueResult, nil) || m.emptyValue(c.FalseResult, nil))
+	if !ok {
+		return false
+	}
+	for _, x := range live(c) {
+		if m.emptyValue(x, nil) {
+			return true
+		}
+	}
+	return false
 }
 
 // stringValue returns the value of a constant string expression.

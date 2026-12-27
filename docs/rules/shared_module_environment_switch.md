@@ -1,6 +1,6 @@
 # shared_module_environment_switch
 
-Reports comparisons of `var.environment`, `var.env`, `var.stage`, `var.env_name`, or `var.environment_name` with a constant, and `contains([...], var.environment)`, outside variable validations.
+Reports comparisons of `var.environment`, `var.env`, `var.stage`, `var.env_name`, or `var.environment_name` with a constant, and `contains([...], var.environment)`, outside variable validations. `var.stage` counts only when compared with a usual environment name such as `prod` or `staging`. A comparison with `""` is not reported.
 
 Applies to: shared modules (folders matched by `shared_modules`).
 

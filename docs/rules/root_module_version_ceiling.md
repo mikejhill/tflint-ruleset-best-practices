@@ -1,6 +1,6 @@
 # root_module_version_ceiling
 
-Reports `required_version` and provider version constraints made only of `>=`, `>`, and `!=` parts.
+Reports `required_version` and provider version constraints made only of `>=`, `>`, and `!=` parts. Constraints in several blocks count together, as in Terraform.
 
 Applies to: root configurations (folders matched by `root_modules`).
 
@@ -14,7 +14,7 @@ terraform {
 
 ## Why
 
-The next `init -upgrade`, or a new machine, can pull in a major version with breaking changes. A root configuration decides versions for everything it calls, so it is the place to choose them.
+The next `init -upgrade` can pull in a provider's next major version, and a machine with a newer Terraform can run the configuration before anyone has tested it. A root configuration decides versions for everything it calls, so it is the place to choose them.
 
 ## How to fix
 

@@ -8,7 +8,7 @@ Applies to: every module.
 
 ```hcl
 resource "aws_route_table_association" "this" {
-  for_each = toset(aws_subnet.this[*].id) # issue
+  for_each = toset([for s in aws_subnet.this : s.id]) # issue
 }
 ```
 
@@ -28,4 +28,4 @@ resource "aws_route_table_association" "this" {
 }
 ```
 
-Attributes of variables, data sources, and module outputs are not reported, because their values may be known.
+An `arn` or `id` that the resource's own configuration sets is not reported. Attributes of variables, data sources, and module outputs are not reported, because their values may be known.

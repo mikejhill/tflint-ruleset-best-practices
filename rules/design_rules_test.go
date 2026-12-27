@@ -3,6 +3,7 @@ package rules
 import (
 	"testing"
 
+	"github.com/terraform-linters/tflint-plugin-sdk/helper"
 	"github.com/terraform-linters/tflint-plugin-sdk/tflint"
 )
 
@@ -34,6 +35,8 @@ func TestSecretVariableNotSensitive(t *testing.T) {
 		{"switch", `variable "create_secret" { type = bool }`, 0},
 		{"describes a secret", `variable "secret_name" { type = string }`, 0},
 		{"map", `variable "secret" { type = map(string) }`, 0},
+		{"paging marker", `variable "pagination_token" { type = string }`, 0},
+		{"untyped switch", `variable "create_secret" { default = false }`, 0},
 	})
 }
 
@@ -44,6 +47,7 @@ func TestSecretDataSource(t *testing.T) {
 		{"decrypted parameter", "data \"aws_ssm_parameter\" \"p\" {\n  name = \"p\"\n  with_decryption = true\n}", 1},
 		{"plain parameter", `data "aws_ssm_parameter" "p" { name = "p" }`, 0},
 		{"metadata only", `data "aws_secretsmanager_secret" "db" { name = "db" }`, 0},
+		{"metadata of a version", `data "google_secret_manager_secret_version" "x" { fetch_secret_data = false }`, 0},
 		{"ephemeral", `ephemeral "aws_secretsmanager_secret_version" "db" { secret_id = "db" }`, 0},
 	})
 }
@@ -84,6 +88,60 @@ resource "aws_instance" "b" { tags = local.tags }
 		{"ignored argument", "resource \"aws_instance\" \"x\" {\n  tags = { at = timestamp() }\n  lifecycle {\n    ignore_changes = [tags]\n  }\n}", 0},
 		{"ignored tag", "resource \"aws_instance\" \"x\" {\n  tags = { at = timestamp() }\n  lifecycle {\n    ignore_changes = [tags[\"at\"]]\n  }\n}", 0},
 		{"run trigger", `resource "terraform_data" "x" { triggers_replace = timestamp() }`, 0},
+		{"input is not a trigger", `resource "terraform_data" "x" { input = timestamp() }`, 1},
+		{"module named like a trigger", "module \"terraform_data\" {\n  source = \"./x\"\n  triggers_replace = timestamp()\n}", 1},
+		{"other attribute of a local", `
+locals {
+  config = { name = "stable", created = timestamp() }
+}
+resource "aws_s3_object" "x" { key = local.config.name }
+resource "aws_s3_object" "y" { key = local.config["name"] }
+`, 0},
+		{"read attribute of a local", `
+locals {
+  config = { name = "stable", created = timestamp() }
+}
+resource "aws_s3_object" "x" { key = local.config.created }
+`, 1},
+		{"ignored nested block", `
+resource "aws_launch_template" "x" {
+  tag_specifications {
+    tags = { at = timestamp() }
+  }
+  lifecycle {
+    ignore_changes = [tag_specifications]
+  }
+}
+`, 0},
+		{"another tag is ignored", `
+resource "aws_instance" "x" {
+  tags = { at = timestamp(), id = uuid() }
+  lifecycle {
+    ignore_changes = [tags["at"]]
+  }
+}
+`, 1},
+		{"ignored tag in merge", `
+resource "aws_instance" "x" {
+  tags = merge(var.tags, { at = timestamp() })
+  lifecycle {
+    ignore_changes = [tags["at"]]
+  }
+}
+`, 0},
+		{"dynamic block", `
+resource "x_y" "x" {
+  dynamic "setting" {
+    for_each = var.settings
+    content {
+      at = timestamp()
+    }
+  }
+}
+`, 1},
+		{"branch that never runs", `resource "x_y" "x" { bucket = false ? uuid() : "stable" }`, 0},
+		{"comparison with the time", `resource "x_y" "x" { on = timecmp(timestamp(), var.end) > 0 ? "a" : "b" }`, 0},
+		{"cyclic local", "locals {\n  a = local.a\n}\nresource \"x_y\" \"x\" { b = local.a }", 0},
 		{"stable", `resource "aws_s3_object" "x" { key = uuidv5("dns", "example.com") }`, 0},
 	})
 }
@@ -125,6 +183,10 @@ locals {
 		{"in a toggle", gate(`var.create ? toset(aws_subnet.this[*].id) : toset([])`), 1},
 		{"merged", gate(`merge(var.x, { for s in aws_subnet.this : s.id => s })`), 1},
 		{"zipmap", gate(`zipmap(aws_subnet.this[*].id, var.names)`), 1},
+		{"template object key", gate(`{ "x-${aws_vpc.this[0].id}" = 1 }`), 1},
+		{"keyed instance", gate(`toset([aws_subnet.this["a"].id])`), 1},
+		{"local value", "locals {\n  vpc = aws_vpc.this[0].id\n}\n" + gate(`toset([local.vpc])`), 1},
+		{"configured arn", "resource \"x_target\" \"t\" { arn = var.arn }\n" + gate(`toset([x_target.t.arn])`), 0},
 		{"whole resource", gate(`aws_subnet.this`), 0},
 		{"value only", gate(`{ for k, s in aws_subnet.this : k => s.id }`), 0},
 		{"object value", gate(`{ main = aws_vpc.this[0].id }`), 0},
@@ -165,6 +227,11 @@ module "part" {
 		{"try", value(`try(aws_iam_role.this[0].arn, null)`), 0},
 		{"conditional", value(`var.create ? aws_iam_role.this[0].arn : null`), 0},
 		{"one", value(`one(aws_iam_role.this[*].arn)`), 0},
+		{"in a condition", value(`aws_iam_role.this[0].arn == "" ? "a" : "b"`), 1},
+		{"after a test", value(`length(aws_iam_role.this) > 0 && aws_iam_role.this[0].arn != ""`), 0},
+		{"in a for over the resource", value(`[for r in aws_iam_role.this : aws_iam_role.this[0].arn]`), 0},
+		{"in a for over a variable", value(`[for r in var.x : aws_iam_role.this[0].arn]`), 1},
+		{"constant count", "resource \"x_y\" \"on\" { count = true ? 1 : 0 }\n" + value(`x_y.on[0].id`), 0},
 		{"always created", value(`aws_iam_role.always[0].arn`), 0},
 	})
 }
@@ -175,6 +242,7 @@ func TestSharedModuleNullableVariable(t *testing.T) {
 		{"nullable false", "variable \"x\" {\n  default = \"a\"\n  nullable = false\n}", 0},
 		{"nullable on purpose", "variable \"x\" {\n  default = \"a\"\n  nullable = true\n}", 0},
 		{"default null", "variable \"x\" {\n  default = null\n}", 0},
+		{"computed null", "variable \"x\" {\n  default = true ? null : \"x\"\n}", 0},
 		{"required", `variable "x" { type = string }`, 0},
 		{"create has its own rule", "variable \"create\" {\n  default = true\n}", 0},
 	})
@@ -193,6 +261,9 @@ func TestSharedModuleOutputObject(t *testing.T) {
 		{"mapped attribute", value(`{ for k, v in aws_iam_role.this : k => v.arn }`), 0},
 		{"splat attribute", value(`aws_iam_role.this[*].arn`), 0},
 		{"variable", value(`var.x`), 0},
+		{"module", "module \"part\" { source = \"./part\" }\n" + value(`module.part`), 0},
+		{"narrowed by type", role + "output \"x\" {\n  type = object({ arn = string })\n  value = aws_iam_role.this[0]\n}\n", 0},
+		{"type any", role + "output \"x\" {\n  type = any\n  value = aws_iam_role.this[0]\n}\n", 1},
 	})
 }
 
@@ -214,6 +285,8 @@ func TestSharedModuleEnvironmentSwitch(t *testing.T) {
 		{"contains", size(`contains(["prod", "staging"], var.stage) ? 3 : 1`), 1},
 		{"local", "locals {\n  is_prod = var.environment == \"prod\"\n}\n", 1},
 		{"used as text", size(`"web-${var.environment}"`), 0},
+		{"empty test", size(`var.environment == "" ? 1 : 2`), 0},
+		{"build stage", size(`var.stage == "compile" ? 1 : 2`), 0},
 		{"another variable", size(`var.tier == "gold" ? 3 : 1`), 0},
 		{"validation", `
 variable "environment" {
@@ -245,6 +318,7 @@ func TestRootModuleVersionCeiling(t *testing.T) {
 		{"pessimistic", tf("~> 1.17.0", "~> 6.12"), 0},
 		{"range", tf(">= 1.9, < 2.0", "<= 6.20"), 0},
 		{"exact", tf("1.17.3", "= 6.12.0"), 0},
+		{"ceiling in another block", tf(">= 1.9", "~> 6.12") + "terraform {\n  required_version = \"< 2.0\"\n}\n", 0},
 	})
 }
 
@@ -257,6 +331,8 @@ func TestRootModuleStateLock(t *testing.T) {
 		{"lock off", backend("s3", "bucket = \"b\"\nuse_lockfile = false"), 1},
 		{"lockfile", backend("s3", "bucket = \"b\"\nuse_lockfile = true"), 0},
 		{"dynamodb", backend("s3", "bucket = \"b\"\ndynamodb_table = \"t\""), 0},
+		{"empty table", backend("s3", "bucket = \"b\"\ndynamodb_table = \"\""), 1},
+		{"null lock", backend("s3", "bucket = \"b\"\nuse_lockfile = null"), 1},
 		{"partial", backend("s3", ""), 0},
 		{"other backend", backend("gcs", `bucket = "b"`), 0},
 	})
@@ -266,4 +342,78 @@ func TestScopedRulesStayInScope(t *testing.T) {
 	src := "variable \"x\" {\n  default = \"a\"\n}\n\nresource \"aws_s3_bucket\" \"y\" {\n  bucket = terraform.workspace\n}\n\n" +
 		"terraform {\n  required_version = \">= 1.9\"\n}\n"
 	expect(t, run(t, src, false))
+}
+
+func TestOverrideFilesAreMerged(t *testing.T) {
+	sharedPatterns, rootPatterns = []string{"."}, []string{"."}
+	t.Cleanup(func() { sharedPatterns, rootPatterns = nil, nil })
+	main := `
+terraform {
+  required_version = ">= 1.9"
+  required_providers {
+    aws = { source = "hashicorp/aws", version = ">= 6.0" }
+    tls = { source = "hashicorp/tls", version = ">= 4.0" }
+  }
+  backend "s3" {
+    bucket = "b"
+  }
+}
+variable "token" {
+  type = string
+}
+resource "aws_instance" "x" {
+  tags = { at = timestamp() }
+  lifecycle {
+    ignore_changes  = all
+    prevent_destroy = true
+  }
+}
+`
+	override := `
+terraform {
+  required_version = "~> 1.17.0"
+  required_providers {
+    aws = { source = "hashicorp/aws", version = "~> 6.0" }
+  }
+  backend "s3" {
+    bucket       = "b"
+    use_lockfile = true
+  }
+}
+variable "token" {
+  sensitive = true
+}
+resource "aws_instance" "x" {
+  tags = {}
+  lifecycle {
+    ignore_changes = [ami]
+  }
+}
+`
+	for _, c := range []struct {
+		rule          tflint.Rule
+		alone, merged int
+	}{
+		{NewRootModuleVersionCeilingRule(), 3, 1}, // tls stays open
+		{NewRootModuleStateLockRule(), 1, 0},
+		{NewSecretVariableNotSensitiveRule(), 1, 0},
+		{NewIgnoreChangesAllRule(), 1, 0},
+		{NewNondeterministicFunctionRule(), 0, 0},
+	} {
+		for _, files := range []struct {
+			files map[string]string
+			want  int
+		}{
+			{map[string]string{"main.tf": main}, c.alone},
+			{map[string]string{"main.tf": main, "a_override.tf": override}, c.merged},
+		} {
+			runner := helper.TestRunner(t, files.files)
+			if err := c.rule.Check(runner); err != nil {
+				t.Fatal(err)
+			}
+			if len(runner.Issues) != files.want {
+				t.Errorf("%s with %d files: got %d issues, want %d: %v", c.rule.Name(), len(files.files), len(runner.Issues), files.want, runner.Issues)
+			}
+		}
+	}
 }

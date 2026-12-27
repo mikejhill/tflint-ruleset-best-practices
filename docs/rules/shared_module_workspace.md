@@ -1,6 +1,6 @@
 # shared_module_workspace
 
-Reports `terraform.workspace` in shared modules.
+Reports `terraform.workspace`, and OpenTofu's `tofu.workspace`, in shared modules.
 
 Applies to: shared modules (folders matched by `shared_modules`).
 

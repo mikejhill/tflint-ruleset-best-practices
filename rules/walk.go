@@ -18,6 +18,31 @@ func (b *base) checkModule(runner tflint.Runner, fn func(m *Module) error) error
 	return fn(m)
 }
 
+// checkMissing is checkModule for a rule that reports something missing. It stays silent
+// when the folder holds configuration the plugin does not see, which may declare it.
+func (b *base) checkMissing(runner tflint.Runner, fn func(m *Module) error) error {
+	return b.checkModule(runner, func(m *Module) error {
+		if m.JSON["*"] || unseenConfig(runner) {
+			return nil
+		}
+		return fn(m)
+	})
+}
+
+// isUnset reports whether an argument is absent or a constant null, false, or "".
+func isUnset(a *hclsyntax.Attribute) bool {
+	if a == nil {
+		return true
+	}
+	v, ok := constant(a.Expr)
+	if !ok {
+		return false
+	}
+	on, isBool := v.bool()
+	s, isString := v.string()
+	return v.null() || (isBool && !on) || (isString && s == "")
+}
+
 // attrsIn returns the arguments of a body and its nested blocks in source order, skipping
 // nested blocks whose type is in skip.
 func attrsIn(body *hclsyntax.Body, skip map[string]bool) []*hclsyntax.Attribute {
@@ -27,18 +52,6 @@ func attrsIn(body *hclsyntax.Body, skip map[string]bool) []*hclsyntax.Attribute 
 			out = append(out, attrsIn(nb.Body, skip)...)
 		}
 	}
-	return out
-}
-
-// calls returns the calls in expr to any of the named functions, in source order.
-func calls(expr hclsyntax.Expression, names map[string]bool) []*hclsyntax.FunctionCallExpr {
-	var out []*hclsyntax.FunctionCallExpr
-	_ = hclsyntax.VisitAll(expr, func(n hclsyntax.Node) hcl.Diagnostics {
-		if c, ok := n.(*hclsyntax.FunctionCallExpr); ok && names[c.Name] {
-			out = append(out, c)
-		}
-		return nil
-	})
 	return out
 }
 
@@ -65,23 +78,31 @@ func (m *Module) block(addr string) *Block {
 	return nil
 }
 
+// instance says which part of a resource or module call a reference selects.
+type instance int
+
+const (
+	wholeObject   instance = iota // x.y
+	firstInstance                 // x.y[0]
+	otherInstance                 // x.y["key"], x.y[1]
+)
+
 // objectRef splits a reference to an object of this module into the address of the object,
-// whether it selects the first instance ([0]), and the steps after the object or instance.
-// ok is false for any other reference, including one with another instance key.
-func objectRef(tr hcl.Traversal) (addr string, first bool, rest hcl.Traversal, ok bool) {
+// the instance it selects, and the steps after that. ok is false for any other reference.
+func objectRef(tr hcl.Traversal) (addr string, inst instance, rest hcl.Traversal, ok bool) {
 	pos := 2
 	switch tr.RootName() {
 	case "data", "ephemeral":
 		pos = 3
 	case "local", "var", "count", "each", "self", "path", "terraform", "resource":
-		return "", false, nil, false
+		return "", wholeObject, nil, false
 	}
 	if len(tr) < pos {
-		return "", false, nil, false
+		return "", wholeObject, nil, false
 	}
 	names := attrNames(tr[1:pos])
 	if len(names) != pos-1 {
-		return "", false, nil, false
+		return "", wholeObject, nil, false
 	}
 	addr = tr.RootName()
 	for _, n := range names {
@@ -90,11 +111,11 @@ func objectRef(tr hcl.Traversal) (addr string, first bool, rest hcl.Traversal, o
 	rest = tr[pos:]
 	if len(rest) > 0 {
 		if idx, isIndex := rest[0].(hcl.TraverseIndex); isIndex {
-			if !isZero(idx.Key) {
-				return "", false, nil, false
+			if isZero(idx.Key) {
+				return addr, firstInstance, rest[1:], true
 			}
-			return addr, true, rest[1:], true
+			return addr, otherInstance, rest[1:], true
 		}
 	}
-	return addr, false, rest, true
+	return addr, wholeObject, rest, true
 }
