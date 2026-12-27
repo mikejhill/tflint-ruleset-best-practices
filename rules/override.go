@@ -31,7 +31,7 @@ func mergeOverrides(blocks []*Block) []*Block {
 		default:
 			base := -1
 			for i, b := range out {
-				if b.Type == o.Type && b.Address() != "" && b.Address() == o.Address() {
+				if key := overrideKey(b); key != "" && key == overrideKey(o) {
 					base = i
 				}
 			}
@@ -43,6 +43,18 @@ func mergeOverrides(blocks []*Block) []*Block {
 		}
 	}
 	return out
+}
+
+// overrideKey identifies the block an override file's block applies to, or "".
+func overrideKey(b *Block) string {
+	if b.Type != "provider" || len(b.Labels) != 1 {
+		return b.Address()
+	}
+	alias := ""
+	if a := b.Attr("alias"); a != nil {
+		alias, _ = stringValue(a.Expr)
+	}
+	return "provider." + b.Labels[0] + "." + alias
 }
 
 func withBody(b *Block, body *hclsyntax.Body) *Block {
@@ -64,7 +76,7 @@ func dropReplaced(base, over *hclsyntax.Body) *hclsyntax.Body {
 	c := *base
 	c.Attributes = hclsyntax.Attributes{}
 	for name, a := range base.Attributes {
-		if over.Attributes[name] == nil {
+		if o := over.Attributes[name]; o == nil || (name == "ignore_changes" && addsToIgnored(a, o)) {
 			c.Attributes[name] = a
 		}
 	}
@@ -96,6 +108,16 @@ func dropReplaced(base, over *hclsyntax.Body) *hclsyntax.Body {
 	return &c
 }
 
+// addsToIgnored reports whether an ignore_changes argument stays in force beside the one in
+// an override file: Terraform keeps "all", and keeps the list when the override's is empty.
+func addsToIgnored(base, over *hclsyntax.Attribute) bool {
+	if hcl.ExprAsKeyword(base.Expr) == "all" {
+		return true
+	}
+	list, diags := hcl.ExprList(over.Expr)
+	return !diags.HasErrors() && len(list) == 0
+}
+
 // overlay returns base with the arguments and nested blocks of over applied.
 func overlay(base, over *hclsyntax.Body) *hclsyntax.Body {
 	c := dropReplaced(base, over)
@@ -104,48 +126,4 @@ func overlay(base, over *hclsyntax.Body) *hclsyntax.Body {
 	}
 	c.Blocks = append(c.Blocks, over.Blocks...)
 	return c
-}
-
-// constant returns the value of an expression that refers to nothing, or ok = false.
-func constant(expr hclsyntax.Expression) (v constantValue, ok bool) {
-	if expr == nil || len(expr.Variables()) > 0 {
-		return v, false
-	}
-	val, diags := expr.Value(nil)
-	if diags.HasErrors() || !val.IsWhollyKnown() {
-		return v, false
-	}
-	return constantValue{val}, true
-}
-
-// live returns the branches of a conditional that can run: one when the condition is
-// constant, otherwise both.
-func live(e *hclsyntax.ConditionalExpr) []hclsyntax.Expression {
-	if v, ok := constant(e.Condition); ok {
-		if on, ok := v.bool(); ok {
-			if on {
-				return []hclsyntax.Expression{e.TrueResult}
-			}
-			return []hclsyntax.Expression{e.FalseResult}
-		}
-	}
-	return []hclsyntax.Expression{e.TrueResult, e.FalseResult}
-}
-
-// pathNames returns the names in a traversal's steps, leaving out instance and list numbers.
-// ok is false when a step is neither a name nor a constant key.
-func pathNames(steps hcl.Traversal) (out []string, ok bool) {
-	for _, s := range steps {
-		switch s := s.(type) {
-		case hcl.TraverseAttr:
-			out = append(out, s.Name)
-		case hcl.TraverseIndex:
-			if key, isString := (constantValue{s.Key}).string(); isString {
-				out = append(out, key)
-			}
-		default:
-			return nil, false
-		}
-	}
-	return out, true
 }

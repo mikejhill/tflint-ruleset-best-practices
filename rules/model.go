@@ -46,6 +46,7 @@ type Module struct {
 	conditions map[string]map[string]bool
 	off        map[string]bool
 	unknown    map[string]string
+	constants  map[string]*constantValue
 	// comments maps file name to the set of line numbers that hold a comment.
 	comments map[string]map[int]bool
 }
@@ -76,6 +77,7 @@ func LoadModule(runner tflint.Runner) (*Module, error) {
 		conditions:    map[string]map[string]bool{},
 		off:           map[string]bool{},
 		unknown:       map[string]string{},
+		constants:     map[string]*constantValue{},
 		comments:      map[string]map[int]bool{},
 	}
 	for _, name := range names {

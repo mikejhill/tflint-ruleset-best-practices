@@ -24,7 +24,7 @@ resource "terraform_data" "deploy" {
 }
 ```
 
-Terraform 1.9+ can move the state, so nothing runs again:
+Terraform 1.9+ can move the state:
 
 ```hcl
 moved {
@@ -33,4 +33,4 @@ moved {
 }
 ```
 
-Keep `triggers_replace` the same map as `triggers`. A value of another shape replaces the resource and runs its provisioners again.
+The moved state holds the triggers as an object. Write `triggers_replace` as an object with the same keys and string values, as above. A list, or a variable of type `map(string)`, has another type, so Terraform replaces the resource and runs its provisioners again. Apply only when the plan shows the move and no replacement.

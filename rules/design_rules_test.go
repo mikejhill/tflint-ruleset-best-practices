@@ -45,6 +45,7 @@ func TestSecretDataSource(t *testing.T) {
 		{"secret", `data "aws_secretsmanager_secret_version" "db" { secret_id = "db" }`, 1},
 		{"in a check", "check \"c\" {\n  data \"azurerm_key_vault_secret\" \"db\" {}\n}", 1},
 		{"decrypted parameter", "data \"aws_ssm_parameter\" \"p\" {\n  name = \"p\"\n  with_decryption = true\n}", 1},
+		{"published parameter", "data \"aws_ssm_parameter\" \"p\" {\n  name = \"/aws/service/x\"\n  with_decryption = true\n}", 0},
 		{"plain parameter", `data "aws_ssm_parameter" "p" { name = "p" }`, 0},
 		{"metadata only", `data "aws_secretsmanager_secret" "db" { name = "db" }`, 0},
 		{"metadata of a version", `data "google_secret_manager_secret_version" "x" { fetch_secret_data = false }`, 0},
@@ -141,6 +142,21 @@ resource "x_y" "x" {
 `, 1},
 		{"branch that never runs", `resource "x_y" "x" { bucket = false ? uuid() : "stable" }`, 0},
 		{"comparison with the time", `resource "x_y" "x" { on = timecmp(timestamp(), var.end) > 0 ? "a" : "b" }`, 0},
+		{"growing cycle", "locals {\n  a = { nested = local.a }\n}\nresource \"x_y\" \"x\" { b = local.a }", 0},
+		{"growing read cycle", "locals {\n  a = local.a.value\n}\nresource \"x_y\" \"x\" { b = local.a }", 0},
+		{"other list element", "locals {\n  n = [\"stable\", uuid()]\n}\nresource \"x_y\" \"x\" { b = local.n[0] }", 0},
+		{"read list element", "locals {\n  n = [\"stable\", uuid()]\n}\nresource \"x_y\" \"x\" { b = local.n[1] }", 1},
+		{"unused fallback", `resource "x_y" "x" { b = [try("fixed", uuid()), coalesce("fixed", timestamp())] }`, 0},
+		{"used fallback", `resource "x_y" "x" { b = coalesce(var.b, uuid()) }`, 1},
+		{"replaced in merge", `resource "x_y" "x" { tags = merge({ at = timestamp() }, { at = "fixed" }) }`, 0},
+		{"replaced local in merge", "locals {\n  t = { at = timestamp() }\n}\nresource \"x_y\" \"x\" { tags = merge(local.t, { at = \"fixed\" }) }", 0},
+		{"wins in merge", `resource "x_y" "x" { tags = merge({ at = "fixed" }, { at = timestamp() }) }`, 1},
+		{"no instances", "resource \"x_y\" \"x\" {\n  count = 0\n  b = uuid()\n}", 0},
+		{"constant local switch", "locals {\n  on = true\n}\nresource \"x_y\" \"x\" { b = local.on ? \"a\" : uuid() }", 0},
+		{"loop variable named local", "locals {\n  at = timestamp()\n}\nresource \"x_y\" \"x\" { b = [for local in var.x : local.at] }", 0},
+		{"quoted ignore", "resource \"x_y\" \"x\" {\n  b = uuid()\n  lifecycle {\n    ignore_changes = [\"b\"]\n  }\n}", 0},
+		{"versioned store", "resource \"terraform_data\" \"x\" {\n  store {\n    input = uuid()\n    version = 1\n  }\n}", 0},
+		{"object key", `resource "x_y" "x" { b = { (uuid()) = "fixed" } }`, 1},
 		{"cyclic local", "locals {\n  a = local.a\n}\nresource \"x_y\" \"x\" { b = local.a }", 0},
 		{"stable", `resource "aws_s3_object" "x" { key = uuidv5("dns", "example.com") }`, 0},
 	})
@@ -183,6 +199,8 @@ locals {
 		{"in a toggle", gate(`var.create ? toset(aws_subnet.this[*].id) : toset([])`), 1},
 		{"merged", gate(`merge(var.x, { for s in aws_subnet.this : s.id => s })`), 1},
 		{"zipmap", gate(`zipmap(aws_subnet.this[*].id, var.names)`), 1},
+		{"no instances", "resource \"x_y\" \"none\" { count = 0 }\n" + gate(`toset(x_y.none[*].id)`), 0},
+		{"for over nothing", gate(`toset([for x in [] : aws_vpc.this[0].id])`), 0},
 		{"template object key", gate(`{ "x-${aws_vpc.this[0].id}" = 1 }`), 1},
 		{"keyed instance", gate(`toset([aws_subnet.this["a"].id])`), 1},
 		{"local value", "locals {\n  vpc = aws_vpc.this[0].id\n}\n" + gate(`toset([local.vpc])`), 1},
@@ -231,6 +249,9 @@ module "part" {
 		{"after a test", value(`length(aws_iam_role.this) > 0 && aws_iam_role.this[0].arn != ""`), 0},
 		{"in a for over the resource", value(`[for r in aws_iam_role.this : aws_iam_role.this[0].arn]`), 0},
 		{"in a for over a variable", value(`[for r in var.x : aws_iam_role.this[0].arn]`), 1},
+		{"filtered for", value(`[for r in var.x : aws_iam_role.this[0].arn if var.create]`), 0},
+		{"collection of a for", value(`[for r in aws_iam_role.this[0].policies : r]`), 1},
+		{"constant local count", "locals {\n  on = true\n}\nresource \"x_y\" \"on\" { count = local.on ? 1 : 0 }\n" + value(`x_y.on[0].id`), 0},
 		{"constant count", "resource \"x_y\" \"on\" { count = true ? 1 : 0 }\n" + value(`x_y.on[0].id`), 0},
 		{"always created", value(`aws_iam_role.always[0].arn`), 0},
 	})
@@ -318,6 +339,7 @@ func TestRootModuleVersionCeiling(t *testing.T) {
 		{"pessimistic", tf("~> 1.17.0", "~> 6.12"), 0},
 		{"range", tf(">= 1.9, < 2.0", "<= 6.20"), 0},
 		{"exact", tf("1.17.3", "= 6.12.0"), 0},
+		{"ceiling in the provider block", tf("~> 1.17.0", ">= 6.0") + "provider \"aws\" {\n  version = \"< 7.0\"\n}\n", 0},
 		{"ceiling in another block", tf(">= 1.9", "~> 6.12") + "terraform {\n  required_version = \"< 2.0\"\n}\n", 0},
 	})
 }
@@ -327,13 +349,14 @@ func TestRootModuleStateLock(t *testing.T) {
 		return "terraform {\n  backend \"" + kind + "\" {\n" + args + "\n  }\n}\n"
 	}
 	checkCases(t, NewRootModuleStateLockRule(), []ruleCase{
-		{"no lock", backend("s3", `bucket = "b"`), 1},
-		{"lock off", backend("s3", "bucket = \"b\"\nuse_lockfile = false"), 1},
-		{"lockfile", backend("s3", "bucket = \"b\"\nuse_lockfile = true"), 0},
-		{"dynamodb", backend("s3", "bucket = \"b\"\ndynamodb_table = \"t\""), 0},
-		{"empty table", backend("s3", "bucket = \"b\"\ndynamodb_table = \"\""), 1},
-		{"null lock", backend("s3", "bucket = \"b\"\nuse_lockfile = null"), 1},
+		{"no lock", backend("s3", "bucket = \"b\"\nkey = \"k\""), 1},
+		{"lock off", backend("s3", "bucket = \"b\"\nkey = \"k\"\nuse_lockfile = false"), 1},
+		{"lockfile", backend("s3", "bucket = \"b\"\nkey = \"k\"\nuse_lockfile = true"), 0},
+		{"dynamodb", backend("s3", "bucket = \"b\"\nkey = \"k\"\ndynamodb_table = \"t\""), 0},
+		{"empty table", backend("s3", "bucket = \"b\"\nkey = \"k\"\ndynamodb_table = \"\""), 1},
+		{"null lock", backend("s3", "bucket = \"b\"\nkey = \"k\"\nuse_lockfile = null"), 1},
 		{"partial", backend("s3", ""), 0},
+		{"key passed at init", backend("s3", `bucket = "b"`), 0},
 		{"other backend", backend("gcs", `bucket = "b"`), 0},
 	})
 }
@@ -356,6 +379,7 @@ terraform {
   }
   backend "s3" {
     bucket = "b"
+    key    = "k"
   }
 }
 variable "token" {
@@ -377,6 +401,7 @@ terraform {
   }
   backend "s3" {
     bucket       = "b"
+    key          = "k"
     use_lockfile = true
   }
 }
@@ -397,7 +422,7 @@ resource "aws_instance" "x" {
 		{NewRootModuleVersionCeilingRule(), 3, 1}, // tls stays open
 		{NewRootModuleStateLockRule(), 1, 0},
 		{NewSecretVariableNotSensitiveRule(), 1, 0},
-		{NewIgnoreChangesAllRule(), 1, 0},
+		{NewIgnoreChangesAllRule(), 1, 1}, // Terraform keeps "all"
 		{NewNondeterministicFunctionRule(), 0, 0},
 	} {
 		for _, files := range []struct {
@@ -415,5 +440,18 @@ resource "aws_instance" "x" {
 				t.Errorf("%s with %d files: got %d issues, want %d: %v", c.rule.Name(), len(files.files), len(runner.Issues), files.want, runner.Issues)
 			}
 		}
+	}
+}
+
+func TestEmptyOverrideKeepsIgnoredChanges(t *testing.T) {
+	runner := helper.TestRunner(t, map[string]string{
+		"main.tf":     "resource \"x_y\" \"x\" {\n  b = timestamp()\n  lifecycle {\n    ignore_changes = [b]\n  }\n}\n",
+		"override.tf": "resource \"x_y\" \"x\" {\n  lifecycle {\n    ignore_changes = []\n  }\n}\n",
+	})
+	if err := NewNondeterministicFunctionRule().Check(runner); err != nil {
+		t.Fatal(err)
+	}
+	if len(runner.Issues) != 0 {
+		t.Errorf("Terraform keeps the list: %v", runner.Issues)
 	}
 }

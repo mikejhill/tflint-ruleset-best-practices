@@ -9,6 +9,9 @@ Applies to: every module.
 ```hcl
 resource "aws_route_table_association" "this" {
   for_each = toset([for s in aws_subnet.this : s.id]) # issue
+
+  subnet_id      = each.value
+  route_table_id = var.route_table_id
 }
 ```
 
@@ -24,7 +27,17 @@ Key by a name from configuration and use the attribute as the value:
 resource "aws_route_table_association" "this" {
   for_each = aws_subnet.this # keyed by var.subnets
 
-  subnet_id = each.value.id
+  subnet_id      = each.value.id
+  route_table_id = var.route_table_id
+}
+```
+
+New keys mean new addresses. If the instances already exist, add one `moved` block per key, or Terraform destroys and recreates them. Apply only when the plan replaces nothing:
+
+```hcl
+moved {
+  from = aws_route_table_association.this["subnet-0abc"]
+  to   = aws_route_table_association.this["private-a"]
 }
 ```
 

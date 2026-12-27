@@ -1,11 +1,12 @@
 package rules
 
 import (
+	"fmt"
 	"slices"
-	"strings"
 
 	hcl "github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/zclconf/go-cty/cty"
 )
 
 // volatileWalk finds the calls to nondeterministic functions whose result becomes part of an
@@ -16,8 +17,10 @@ type volatileWalk struct {
 	// ignored holds the paths in lifecycle.ignore_changes.
 	ignored [][]string
 	// seen ends cycles and keeps locals that share others from being followed twice.
-	seen  map[string]bool
-	found []*hclsyntax.FunctionCallExpr
+	seen map[string]bool
+	// active holds the locals being followed. A cycle would grow its path forever.
+	active map[string]bool
+	found  []*hclsyntax.FunctionCallExpr
 }
 
 // body walks the arguments of a body and its nested blocks. at is the path of the body.
@@ -32,8 +35,10 @@ func (w *volatileWalk) body(b *hclsyntax.Body, at []string, skip map[string]bool
 		if skip[nb.Type] {
 			continue
 		}
-		inner := nb.Body
 		if nb.Type == "dynamic" {
+			if it := nb.Body.Attributes["iterator"]; it != nil && hcl.ExprAsKeyword(it.Expr) == "local" {
+				continue
+			}
 			for _, cb := range nb.Body.Blocks {
 				if cb.Type == "content" {
 					w.body(cb.Body, join(at, blockKind(nb)), skip)
@@ -41,7 +46,7 @@ func (w *volatileWalk) body(b *hclsyntax.Body, at []string, skip map[string]bool
 			}
 			continue
 		}
-		w.body(inner, join(at, nb.Type), skip)
+		w.body(nb.Body, join(at, nb.Type), skip)
 	}
 }
 
@@ -68,14 +73,18 @@ func (w *volatileWalk) value(expr hclsyntax.Expression, read, at []string, exact
 	case nil, *hclsyntax.LiteralValueExpr, *hclsyntax.BinaryOpExpr, *hclsyntax.UnaryOpExpr:
 		// Comparing with the time gives the same answer in almost every plan.
 	case *hclsyntax.ConditionalExpr:
-		for _, x := range live(e) {
+		for _, x := range w.m.live(e) {
 			w.value(x, read, at, exact)
 		}
 	case *hclsyntax.ObjectConsExpr:
 		w.object(e, read, at, exact)
 	case *hclsyntax.TupleConsExpr:
-		for _, x := range e.Exprs {
-			w.value(x, read, at, exact)
+		for i, x := range e.Exprs {
+			if len(read) == 0 {
+				w.value(x, nil, at, exact)
+			} else if read[0] == fmt.Sprintf("#%d", i) {
+				w.value(x, read[1:], at, exact)
+			}
 		}
 	case *hclsyntax.TemplateExpr:
 		for _, p := range e.Parts {
@@ -86,7 +95,7 @@ func (w *volatileWalk) value(expr hclsyntax.Expression, read, at []string, exact
 	case *hclsyntax.TemplateJoinExpr:
 		w.value(e.Tuple, nil, at, false)
 	case *hclsyntax.ForExpr:
-		if len(read) > 0 {
+		if len(read) > 0 || w.m.neverRuns(e) || e.KeyVar == "local" || e.ValVar == "local" {
 			return
 		}
 		if e.KeyExpr != nil {
@@ -118,7 +127,11 @@ func (w *volatileWalk) object(e *hclsyntax.ObjectConsExpr, read, at []string, ex
 			}
 			w.value(item.ValueExpr, nil, below, exact)
 		default:
-			w.value(item.KeyExpr, nil, at, false)
+			key := item.KeyExpr
+			if k, ok := key.(*hclsyntax.ObjectConsKeyExpr); ok {
+				key = k.Wrapped
+			}
+			w.value(key, nil, at, false)
 			w.value(item.ValueExpr, nil, at, false)
 		}
 	}
@@ -147,8 +160,17 @@ func (w *volatileWalk) call(e *hclsyntax.FunctionCallExpr, read, at []string, ex
 	switch e.Name {
 	case "length", "keys", "can", "timecmp", "contains", "alltrue", "anytrue", "startswith", "endswith", "type":
 		return // the result does not hold the value
-	case "merge", "try", "coalesce", "tomap", "sensitive", "nonsensitive":
-		// These return an argument, or the attributes of all of them.
+	case "merge":
+		w.merge(e, read, at, exact)
+	case "try", "coalesce":
+		// The first argument that has a value is the result.
+		for _, a := range e.Args {
+			w.value(a, read, at, exact)
+			if v, ok := w.m.constant(a); ok && (e.Name == "try" || !v.null()) {
+				return
+			}
+		}
+	case "tomap", "sensitive", "nonsensitive":
 		for _, a := range e.Args {
 			w.value(a, read, at, exact)
 		}
@@ -162,28 +184,71 @@ func (w *volatileWalk) call(e *hclsyntax.FunctionCallExpr, read, at []string, ex
 	}
 }
 
+// merge walks the arguments of merge() from the last, because a later key wins. A key that a
+// later argument writes out hides the same key in the ones before.
+func (w *volatileWalk) merge(e *hclsyntax.FunctionCallExpr, read, at []string, exact bool) {
+	outer := w.ignored
+	defer func() { w.ignored = outer }()
+	for i := len(e.Args) - 1; i >= 0; i-- {
+		w.value(e.Args[i], read, at, exact)
+		obj, ok := unparen(e.Args[i]).(*hclsyntax.ObjectConsExpr)
+		if !ok {
+			continue
+		}
+		for _, item := range obj.Items {
+			name, known := keyName(item.KeyExpr)
+			if !known {
+				continue
+			}
+			if len(read) > 0 && name == read[0] {
+				return
+			}
+			if len(read) == 0 {
+				w.ignored = append(slices.Clone(w.ignored), join(at, name))
+			}
+		}
+	}
+}
+
 func (w *volatileWalk) local(tr hcl.Traversal, read, at []string, exact bool) {
 	if tr.RootName() != "local" || len(tr) < 2 {
 		return
 	}
 	key := referenceAddr(tr[:2])
 	le, ok := w.m.locals[key]
-	if !ok {
+	if !ok || w.active[key] {
 		return
 	}
-	names, ok := pathNames(tr[2:])
-	if !ok {
-		return
-	}
-	read = append(names, read...)
-	sep := "\x00"
-	id := key + sep + strings.Join(read, sep) + sep + sep + strings.Join(at, sep)
-	if !exact {
-		id += sep + "?"
-	}
+	read = append(steps(tr[2:]), read...)
+	id := fmt.Sprintf("%q %q %q %v %q", key, read, at, exact, w.ignored)
 	if w.seen[id] {
 		return
 	}
 	w.seen[id] = true
+	w.active[key] = true
 	w.value(le, read, at, exact)
+	delete(w.active, key)
+}
+
+// steps returns the steps of a traversal as text: a name or string key as it is, a list
+// number as "#0", and anything else as "#".
+func steps(tr hcl.Traversal) []string {
+	out := []string{}
+	for _, s := range tr {
+		step := "#"
+		switch s := s.(type) {
+		case hcl.TraverseRoot:
+			step = s.Name
+		case hcl.TraverseAttr:
+			step = s.Name
+		case hcl.TraverseIndex:
+			if key, ok := (constantValue{s.Key}).string(); ok {
+				step = key
+			} else if s.Key.Type() == cty.Number {
+				step = "#" + s.Key.AsBigFloat().Text('f', -1)
+			}
+		}
+		out = append(out, step)
+	}
+	return out
 }

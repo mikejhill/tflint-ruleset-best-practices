@@ -32,7 +32,7 @@ func (r *SharedModuleNullableVariableRule) Check(runner tflint.Runner) error {
 			if d == nil {
 				continue
 			}
-			if v, ok := constant(d.Expr); ok && v.null() {
+			if v, ok := m.constant(d.Expr); ok && v.null() {
 				continue
 			}
 			if err := runner.EmitIssue(r, fmt.Sprintf("variable %q has a default, but a caller that passes null gets null "+
@@ -94,7 +94,7 @@ func (m *Module) wholeObject(expr hclsyntax.Expression) string {
 			return m.wholeObject(e.CollExpr)
 		}
 	case *hclsyntax.ConditionalExpr:
-		for _, x := range live(e) {
+		for _, x := range m.live(e) {
 			if a := m.wholeObject(x); a != "" {
 				return a
 			}

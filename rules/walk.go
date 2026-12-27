@@ -30,11 +30,11 @@ func (b *base) checkMissing(runner tflint.Runner, fn func(m *Module) error) erro
 }
 
 // isUnset reports whether an argument is absent or a constant null, false, or "".
-func isUnset(a *hclsyntax.Attribute) bool {
+func (m *Module) isUnset(a *hclsyntax.Attribute) bool {
 	if a == nil {
 		return true
 	}
-	v, ok := constant(a.Expr)
+	v, ok := m.constant(a.Expr)
 	if !ok {
 		return false
 	}

@@ -18,4 +18,4 @@ Every attribute of the provider's schema becomes part of the module's interface,
 
 ## How to fix
 
-Output the attributes callers need, one per output, or an object with chosen attributes. An output `type` that names the attributes also works, and is not reported. Neither is a whole module call, whose attributes are outputs someone chose.
+Output the attributes callers need, one per output, or an object with chosen attributes. An output `type` that names the attributes also works (Terraform 1.15+), and is not reported. Neither is a whole module call, whose attributes are outputs someone chose.

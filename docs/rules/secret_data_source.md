@@ -1,6 +1,6 @@
 # secret_data_source
 
-Reports data sources that return a secret and have an ephemeral resource of the same type: AWS Secrets Manager secret versions and random passwords, EKS cluster tokens, SSM parameters with `with_decryption = true`, Azure Key Vault secrets, Google secret versions (unless `fetch_secret_data = false`) and service account tokens, and Vault KV v2 secrets.
+Reports data sources that return a secret and have an ephemeral resource of the same type: AWS Secrets Manager secret versions and random passwords, EKS cluster tokens, SSM parameters with `with_decryption = true` (except AWS's own under `/aws/service/`), Azure Key Vault secrets, Google secret versions (unless `fetch_secret_data = false`) and service account tokens, and Vault KV v2 secrets.
 
 Applies to: every module.
 

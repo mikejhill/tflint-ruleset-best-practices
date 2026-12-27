@@ -133,7 +133,7 @@ Suppress one finding where the exception is deliberate, and say why:
 ## Limitations
 
 - Rules analyze native syntax (`*.tf`). JSON configuration (`*.tf.json`) is only consulted so that rules reporting something missing (`variable "create"`, a backend) do not fire when JSON declares it.
-- TFLint does not pass OpenTofu `*.tofu` files to plugins. In a folder that has any, `depends_on_redundant` and the rules reporting something missing stay silent, because the effective configuration is unknown.
+- TFLint does not pass OpenTofu `*.tofu` files to plugins. In a folder that has any, `depends_on_redundant` and the rules reporting something missing stay silent, because the effective configuration is unknown. Other rules still check a `.tf` file that a `.tofu` file with the same name replaces, because Terraform reads it.
 - Override files (`*_override.tf`) are merged into the blocks they override, as in Terraform. `depends_on_redundant` skips overridden objects instead.
 - Some rules reject valid Terraform on purpose, because a better way nearly always exists: `variable_type_any`, `provisioner`, `null_resource`, `external_data_source`, `ignore_changes_all`, `shared_module_parent_source`, and `shared_module_workspace`. For a real exception, add `# tflint-ignore: <rule> # <reason>`, or disable the rule.
 - Each module is analyzed alone. References stop at module boundaries. Scope globs match the module's own folder, also for child modules TFLint calls with `call_module_type`. Check child modules with `tflint --recursive --config "$(pwd)/.tflint.hcl"`, which runs every module folder with the scope globs resolved from where TFLint starts.

@@ -82,6 +82,14 @@ func (r *RootModuleVersionCeilingRule) Check(runner tflint.Runner) error {
 			bounded[what] = bounded[what] || hasCeiling(constraint)
 			return nil
 		})
+		for _, b := range m.Blocks {
+			// A provider block's version argument is deprecated but still applies.
+			if a := b.Attr("version"); b.Type == "provider" && len(b.Labels) == 1 && a != nil {
+				if v, ok := stringValue(a.Expr); ok && hasCeiling(v) {
+					bounded[b.Labels[0]+" version"] = true
+				}
+			}
+		}
 		return versionConstraints(m, func(what, constraint string, rng hcl.Range) error {
 			if bounded[what] {
 				return nil
@@ -112,8 +120,8 @@ func (r *RootModuleStateLockRule) Check(runner tflint.Runner) error {
 					continue
 				}
 				s3 := &Block{Body: nb.Body}
-				// Without a bucket the block is partial: -backend-config may set the lock too.
-				if s3.Attr("bucket") == nil || !isUnset(s3.Attr("dynamodb_table")) || !isUnset(s3.Attr("use_lockfile")) {
+				// Without a bucket or key the block is partial: -backend-config may set the lock too.
+				if s3.Attr("bucket") == nil || s3.Attr("key") == nil || !m.isUnset(s3.Attr("dynamodb_table")) || !m.isUnset(s3.Attr("use_lockfile")) {
 					continue
 				}
 				if err := runner.EmitIssue(r, "the S3 backend does not lock state, so two runs at once can corrupt it; "+
