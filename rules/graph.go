@@ -262,6 +262,7 @@ func buildGraph(runner tflint.Runner) (*graph, error) {
 // resolveFirst turns every x.r[0] reference into a reference to the whole of x.r when x.r
 // can have at most one instance, and into a plain instance reference otherwise.
 func (g *graph) resolveFirst(locals map[string]hclsyntax.Expression) {
+	proven := map[string]bool{}
 	for _, n := range g.Nodes {
 		for addr, ranges := range n.Refs {
 			whole, ok := strings.CutSuffix(addr, firstSuffix)
@@ -270,7 +271,7 @@ func (g *graph) resolveFirst(locals map[string]hclsyntax.Expression) {
 			}
 			to := whole + instanceSuffix
 			if t := g.Nodes[whole]; t != nil && t.Block != nil && !t.Overridden {
-				if count, ok := t.Block.Body.Attributes["count"]; ok && atMostOne(count.Expr, locals, nil) {
+				if count, ok := t.Block.Body.Attributes["count"]; ok && atMostOne(count.Expr, locals, proven) {
 					to = whole
 				}
 			}
@@ -292,8 +293,10 @@ func sortRanges(ranges []hcl.Range) {
 }
 
 // atMostOne reports whether a count is provably 0 or 1: one of those literals, or a
-// conditional whose branches both are, directly or through locals.
-func atMostOne(expr hclsyntax.Expression, locals map[string]hclsyntax.Expression, seen map[string]bool) bool {
+// conditional whose branches both are, directly or through locals. proven caches the answer
+// per local, so shared locals are followed once; a local is false while it is being followed,
+// which ends cycles.
+func atMostOne(expr hclsyntax.Expression, locals map[string]hclsyntax.Expression, proven map[string]bool) bool {
 	switch e := unparen(expr).(type) {
 	case *hclsyntax.LiteralValueExpr:
 		if e.Val.Type() != cty.Number || !e.Val.IsKnown() || e.Val.IsNull() {
@@ -302,19 +305,22 @@ func atMostOne(expr hclsyntax.Expression, locals map[string]hclsyntax.Expression
 		f, _ := e.Val.AsBigFloat().Float64()
 		return f == 0 || f == 1
 	case *hclsyntax.ConditionalExpr:
-		return atMostOne(e.TrueResult, locals, seen) && atMostOne(e.FalseResult, locals, seen)
+		return atMostOne(e.TrueResult, locals, proven) && atMostOne(e.FalseResult, locals, proven)
 	case *hclsyntax.ScopeTraversalExpr:
 		if e.Traversal.RootName() != "local" || len(e.Traversal) != 2 {
 			return false
 		}
 		key := referenceAddr(e.Traversal)
 		le, ok := locals[key]
-		if !ok || seen[key] {
+		if !ok {
 			return false
 		}
-		next := copySet(seen)
-		next[key] = true
-		return atMostOne(le, locals, next)
+		if done, ok := proven[key]; ok {
+			return done
+		}
+		proven[key] = false
+		proven[key] = atMostOne(le, locals, proven)
+		return proven[key]
 	}
 	return false
 }

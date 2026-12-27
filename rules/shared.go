@@ -95,7 +95,7 @@ func (r *SharedModuleCreateGateRule) Check(runner tflint.Runner) error {
 		}
 		gated := false
 		for _, e := range gateExprs(b) {
-			if m.OffWhen(e, "create", nil) {
+			if m.OffWhen(e, "create") {
 				gated = true
 				break
 			}
@@ -151,7 +151,7 @@ func (r *SharedModuleCreateFlagRule) Check(runner tflint.Runner) error {
 		for _, g := range gates {
 			// The gate must read the flag and depend on it: a gate that is always empty
 			// (count = 0, or flag ? 0 : 0) is off for any flag.
-			if m.Closure(g)["variable."+name] && m.OffWhen(g, name, nil) && !m.OffWhen(g, "", nil) {
+			if m.Closure(g)["variable."+name] && m.OffWhen(g, name) && !m.OffWhen(g, "") {
 				used = true
 				break
 			}
@@ -194,8 +194,8 @@ func (r *SharedModuleSecondaryToggleRule) Check(runner tflint.Runner) error {
 		vars := map[string]bool{}
 		offByCreate := false
 		for _, g := range gateExprs(b) {
-			offByCreate = offByCreate || m.OffWhen(g, "create", nil)
-			for ref := range m.conditionRefs(g.(hclsyntax.Expression), isBoolGate(b, g), nil) {
+			offByCreate = offByCreate || m.OffWhen(g, "create")
+			for ref := range m.conditionRefs(g.(hclsyntax.Expression), isBoolGate(b, g)) {
 				if name, ok := strings.CutPrefix(ref, "variable."); ok {
 					vars[name] = true
 				}

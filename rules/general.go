@@ -133,14 +133,7 @@ func countIsLength(expr hclsyntax.Expression) bool {
 	case *hclsyntax.FunctionCallExpr:
 		switch e.Name {
 		case "length":
-			// The length of a list or map written out in place is fixed.
-			if len(e.Args) == 1 {
-				switch unparen(e.Args[0]).(type) {
-				case *hclsyntax.TupleConsExpr, *hclsyntax.ObjectConsExpr:
-					return false
-				}
-			}
-			return true
+			return !fixedLength(e)
 		case "can", "signum":
 			return false
 		case "try", "coalesce":
@@ -169,6 +162,27 @@ func countIsLength(expr hclsyntax.Expression) bool {
 		case hclsyntax.OpAdd, hclsyntax.OpSubtract, hclsyntax.OpMultiply, hclsyntax.OpDivide, hclsyntax.OpModulo:
 			return countIsLength(e.LHS) || countIsLength(e.RHS)
 		}
+	}
+	return false
+}
+
+// fixedLength reports whether a length() call measures a list written out in place, or a map
+// whose keys are all constants (computed keys may collide). length(list...) passes the list's
+// elements as arguments, so it measures something else.
+func fixedLength(call *hclsyntax.FunctionCallExpr) bool {
+	if len(call.Args) != 1 || call.ExpandFinal {
+		return false
+	}
+	switch e := unparen(call.Args[0]).(type) {
+	case *hclsyntax.TupleConsExpr:
+		return true
+	case *hclsyntax.ObjectConsExpr:
+		for _, item := range e.Items {
+			if v, diags := item.KeyExpr.Value(nil); diags.HasErrors() || !v.IsKnown() {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }

@@ -1,6 +1,8 @@
 package rules
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/terraform-linters/tflint-plugin-sdk/helper"
@@ -132,6 +134,10 @@ func TestFixedLengthCounts(t *testing.T) {
 	for count, want := range map[string]int{
 		"try(length([var.names[0]]), 0)":   0,
 		"signum(length(var.names))":        0,
+		"length([var.a, var.b])":           0,
+		"length({ a = 1, \"b\" = 2 })":     0,
+		"length({ a = 1, (var.key) = 2 })": 1,
+		"length([var.names]...)":           1,
 		"try(length(var.names), 0)":        1,
 		"length([for n in var.names : n])": 1,
 	} {
@@ -151,6 +157,8 @@ func TestSecondarySwitches(t *testing.T) {
 		"either of two switches":  {"count = local.create && (var.a || var.b) ? 1 : 0", false},
 		"or with create":          {"count = var.create ? ((var.create || var.enabled) ? 1 : local.zero) : 0", true},
 		"or with create, a local": {"count = local.create && (var.enabled || local.create) ? 1 : 0", true},
+		"or chain with create":    {"count = (var.create || var.a || var.b) ? (var.create ? 1 : 0) : 0", true},
+		"or chain, local alias":   {"count = local.create && (local.any || var.b) ? 1 : 0", true},
 		"filter with a switch":    {`for_each = local.create ? { for k, v in var.queues : k => v if k == "base" && var.enabled } : {}`, false},
 	}
 	for name, c := range cases {
@@ -159,6 +167,7 @@ func TestSecondarySwitches(t *testing.T) {
 locals {
   create = var.create
   zero   = 0
+  any    = var.a || local.create
 }
 
 resource "aws_sqs_queue" "this" {
@@ -173,5 +182,33 @@ resource "aws_sqs_queue" "dead_letter" {
 				t.Errorf("reported = %v, want %v", got, c.reported)
 			}
 		})
+	}
+}
+
+// Locals that each read the two before them must not be followed once per path.
+func TestLocalChainsAreFollowedOnce(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString("locals {\n  n0 = 1\n  n1 = 0\n  b0 = var.a\n  b1 = var.b\n")
+	for i := 2; i < 60; i++ {
+		fmt.Fprintf(&sb, "  n%d = var.x ? local.n%d : local.n%d\n", i, i-1, i-2)
+		fmt.Fprintf(&sb, "  b%d = local.b%d && local.b%d\n", i, i-1, i-2)
+	}
+	sb.WriteString(`}
+
+resource "aws_iam_role" "this" {
+  count = local.n59
+}
+
+resource "aws_lambda_function" "this" {
+  count      = var.create && local.b59 ? 1 : 0
+  role       = aws_iam_role.this[0].arn
+  depends_on = [aws_iam_role.this]
+}
+`)
+	if got := issueLines(t, NewDependsOnRedundantRule(), sb.String()); len(got) != 1 {
+		t.Errorf("got %v, want one issue", got)
+	}
+	for _, rule := range All() {
+		issueLines(t, rule, sb.String())
 	}
 }
