@@ -18,7 +18,7 @@ The module can no longer be published, copied, or versioned alone, and it create
 
 ## How to fix
 
-Take what the other module provides as an input, and let the root configuration call both. If the nested module already has resources, add a `moved` block to the root configuration, or Terraform destroys and recreates them. Apply only when the plan shows "has moved" for every existing resource and destroys nothing:
+Take what the other module provides as an input, and let the root configuration call both. If the nested module already has resources, add a `moved` block to the root configuration, or Terraform destroys and recreates them. Apply only when the plan shows "has moved" or "(moved from ...)" for every existing resource, and destroys or replaces nothing:
 
 ```hcl
 moved {

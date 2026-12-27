@@ -33,4 +33,4 @@ moved {
 }
 ```
 
-The moved state holds the triggers as an object. Write `triggers_replace` as an object with the same keys and string values, as above. A list, or a variable of type `map(string)`, has another type, so Terraform replaces the resource and runs its provisioners again. Apply only when the plan shows "has moved" and destroys nothing.
+The moved state holds the triggers as an object. Write `triggers_replace` as an object with the same keys and string values, as above. A list, or a variable of type `map(string)`, has another type, so Terraform replaces the resource and runs its provisioners again. Apply only when the plan shows "has moved" or "(moved from ...)", and destroys or replaces nothing.
