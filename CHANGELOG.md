@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/mikejhill/tflint-ruleset-best-practices/compare/v0.1.1...v0.2.0) (2026-12-27)
+
+
+### Features
+
+* add 17 design rules ([#16](https://github.com/mikejhill/tflint-ruleset-best-practices/issues/16)) ([fe1cd55](https://github.com/mikejhill/tflint-ruleset-best-practices/commit/fe1cd550337f3a9b37c6817c806b291e207dbbb9))
+
 ## [0.1.1](https://github.com/mikejhill/tflint-ruleset-best-practices/compare/v0.1.0...v0.1.1) (2026-12-27)
 
 
