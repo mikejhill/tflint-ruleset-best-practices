@@ -133,8 +133,15 @@ func countIsLength(expr hclsyntax.Expression) bool {
 	case *hclsyntax.FunctionCallExpr:
 		switch e.Name {
 		case "length":
+			// The length of a list or map written out in place is fixed.
+			if len(e.Args) == 1 {
+				switch unparen(e.Args[0]).(type) {
+				case *hclsyntax.TupleConsExpr, *hclsyntax.ObjectConsExpr:
+					return false
+				}
+			}
 			return true
-		case "can":
+		case "can", "signum":
 			return false
 		case "try", "coalesce":
 			// The first argument that succeeds (try) or is not null (coalesce) is the value;

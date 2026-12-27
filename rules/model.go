@@ -295,10 +295,7 @@ func copySet(s map[string]bool) map[string]bool {
 func (m *Module) conditionRefs(expr hclsyntax.Expression, cond bool, seen map[string]bool) map[string]bool {
 	out := map[string]bool{}
 	if cond {
-		for r := range m.Closure(expr) {
-			out[r] = true
-		}
-		return out
+		return m.switchRefs(expr, nil)
 	}
 	switch e := unparen(expr).(type) {
 	case *hclsyntax.ConditionalExpr:
@@ -314,10 +311,13 @@ func (m *Module) conditionRefs(expr hclsyntax.Expression, cond bool, seen map[st
 			}
 		}
 	case *hclsyntax.ForExpr:
-		// An if filter that does not look at the element is on or off for all of them: a
-		// switch. One that reads the element (k == "base" || ...) may always keep some.
-		if e.CondExpr != nil && !readsAny(e.CondExpr, e.KeyVar, e.ValVar) {
-			for r := range m.conditionRefs(e.CondExpr, true, seen) {
+		// A part of an if filter that does not look at the element is on or off for all of
+		// them: a switch. One that reads the element (k == "base" || ...) may always keep some.
+		for _, c := range conjuncts(e.CondExpr) {
+			if readsAny(c, e.KeyVar, e.ValVar) {
+				continue
+			}
+			for r := range m.conditionRefs(c, true, seen) {
 				out[r] = true
 			}
 		}
@@ -339,6 +339,70 @@ func (m *Module) conditionRefs(expr hclsyntax.Expression, cond bool, seen map[st
 		}
 	}
 	return out
+}
+
+// switchRefs returns the references that can turn a condition off, following locals. In
+// var.create || x, x cannot: the condition holds whenever the module is on.
+func (m *Module) switchRefs(expr hclsyntax.Expression, seen map[string]bool) map[string]bool {
+	switch e := unparen(expr).(type) {
+	case *hclsyntax.BinaryOpExpr:
+		if e.Op != hclsyntax.OpLogicalAnd && e.Op != hclsyntax.OpLogicalOr {
+			break
+		}
+		left, right := m.switchRefs(e.LHS, seen), m.switchRefs(e.RHS, seen)
+		if e.Op == hclsyntax.OpLogicalOr {
+			if m.isVar(e.LHS, "create", nil) {
+				return left
+			}
+			if m.isVar(e.RHS, "create", nil) {
+				return right
+			}
+		}
+		for r := range right {
+			left[r] = true
+		}
+		return left
+	case *hclsyntax.ScopeTraversalExpr:
+		key := referenceAddr(e.Traversal)
+		le, ok := m.locals[key]
+		if !ok || len(e.Traversal) != 2 || seen[key] {
+			break
+		}
+		next := copySet(seen)
+		next[key] = true
+		return m.switchRefs(le, next)
+	}
+	return m.Closure(expr)
+}
+
+// isVar reports whether expr is var.<name>, directly or through locals.
+func (m *Module) isVar(expr hclsyntax.Expression, name string, seen map[string]bool) bool {
+	t, ok := unparen(expr).(*hclsyntax.ScopeTraversalExpr)
+	if !ok || len(t.Traversal) != 2 {
+		return false
+	}
+	if attr, ok := t.Traversal[1].(hcl.TraverseAttr); ok && t.Traversal.RootName() == "var" {
+		return attr.Name == name
+	}
+	key := referenceAddr(t.Traversal)
+	le, ok := m.locals[key]
+	if !ok || seen[key] {
+		return false
+	}
+	next := copySet(seen)
+	next[key] = true
+	return m.isVar(le, name, next)
+}
+
+// conjuncts splits a condition at its top-level && operators. A nil condition has none.
+func conjuncts(expr hclsyntax.Expression) []hclsyntax.Expression {
+	if expr == nil {
+		return nil
+	}
+	if e, ok := unparen(expr).(*hclsyntax.BinaryOpExpr); ok && e.Op == hclsyntax.OpLogicalAnd {
+		return append(conjuncts(e.LHS), conjuncts(e.RHS)...)
+	}
+	return []hclsyntax.Expression{expr}
 }
 
 // emptyValue is isEmpty that also follows locals.
