@@ -34,6 +34,9 @@ type node struct {
 	// instance still waits for everything x.r's configuration references. x.r[0] counts as
 	// the whole of x.r when x.r's count is at most 1, because it is then the only instance.
 	Refs map[string][]hcl.Range
+	// Expansion holds a module call's count and for_each references, keyed like Refs. Every
+	// object and output of the module waits for them.
+	Expansion map[string][]hcl.Range
 	// DependsOn is the parsed depends_on argument, if present.
 	DependsOn *dependsOn
 	// Overridden marks an object that an override file (override.tf, *_override.tf) also
@@ -102,12 +105,26 @@ func nodeRange(n *node) hcl.Range {
 // depends_on targets. Explicit depends_on entries targeting skipAddr are
 // omitted (all of them, so a duplicated entry cannot justify itself).
 func (n *node) edges(skipAddr string) []string {
+	return n.edgesOver(n.implicitRefs(), skipAddr)
+}
+
+// passEdges returns the edges a path follows through n. A path may enter a module call, or one
+// of its outputs, and leave through count, for_each, or depends_on: Terraform expands the call
+// after those and evaluates everything inside after the expansion.
+func (n *node) passEdges() []string {
+	if n.Kind == kindModule {
+		return n.edgesOver(n.Expansion, "")
+	}
+	return n.edges("")
+}
+
+func (n *node) edgesOver(refs map[string][]hcl.Range, skipAddr string) []string {
 	if n.Overridden {
 		return nil
 	}
 	seen := map[string]bool{}
 	var out []string
-	for addr := range n.implicitRefs() {
+	for addr := range refs {
 		if !seen[addr] {
 			seen[addr] = true
 			out = append(out, addr)
@@ -142,6 +159,8 @@ func (n *node) implicitRefs() map[string][]hcl.Range {
 const (
 	firstSuffix    = "[0]"
 	instanceSuffix = "[key]"
+	// outputInfix separates a module call from the output in the address of a module output.
+	outputInfix = ".output."
 )
 
 // pathTo returns the shortest dependency path from `from` to `target`,
@@ -169,11 +188,11 @@ func (g *graph) pathTo(from *node, target string) []string {
 			}
 			return path
 		}
-		n, ok := g.Nodes[strings.TrimSuffix(cur, instanceSuffix)]
+		n, ok := g.Nodes[declaredBy(cur)]
 		if !ok {
-			continue // leaf: variable, module output, or object outside this module
+			continue // leaf: an object declared outside this module
 		}
-		for _, e := range n.edges("") {
+		for _, e := range n.passEdges() {
 			if visited[e] {
 				continue
 			}
@@ -183,6 +202,16 @@ func (g *graph) pathTo(from *node, target string) []string {
 		}
 	}
 	return nil
+}
+
+// declaredBy returns the address of the block or local behind an edge: the resource of an
+// instance, or the call of a module output.
+func declaredBy(addr string) string {
+	if strings.HasPrefix(addr, "module.") {
+		call, _, _ := strings.Cut(addr, outputInfix)
+		return call
+	}
+	return strings.TrimSuffix(addr, instanceSuffix)
 }
 
 // buildGraph parses every native-syntax file of the current module into a graph.
@@ -263,8 +292,8 @@ func buildGraph(runner tflint.Runner) (*graph, error) {
 // can have at most one instance, and into a plain instance reference otherwise.
 func (g *graph) resolveFirst(locals map[string]hclsyntax.Expression) {
 	proven := map[string]bool{}
-	for _, n := range g.Nodes {
-		for addr, ranges := range n.Refs {
+	resolve := func(refs map[string][]hcl.Range) {
+		for addr, ranges := range refs {
 			whole, ok := strings.CutSuffix(addr, firstSuffix)
 			if !ok {
 				continue
@@ -275,10 +304,14 @@ func (g *graph) resolveFirst(locals map[string]hclsyntax.Expression) {
 					to = whole
 				}
 			}
-			delete(n.Refs, addr)
-			n.Refs[to] = append(n.Refs[to], ranges...)
-			sortRanges(n.Refs[to])
+			delete(refs, addr)
+			refs[to] = append(refs[to], ranges...)
+			sortRanges(refs[to])
 		}
+	}
+	for _, n := range g.Nodes {
+		resolve(n.Refs)
+		resolve(n.Expansion)
 	}
 }
 
@@ -340,7 +373,13 @@ var (
 
 func newBlockNode(addr, kind string, block *hclsyntax.Block) *node {
 	n := &node{Addr: addr, Kind: kind, Block: block, Refs: map[string][]hcl.Range{}}
+	if kind == kindModule {
+		n.Expansion = map[string][]hcl.Range{}
+	}
 	for name, attr := range block.Body.Attributes {
+		if kind == kindModule && (name == "count" || name == "for_each") {
+			addExprRefs(attr.Expr, n.Expansion, nil)
+		}
 		if ignoredTopAttrs[name] || (kind == kindModule && ignoredModuleAttrs[name]) {
 			continue
 		}
@@ -592,10 +631,10 @@ func referenceAddr(tr hcl.Traversal) string {
 		}
 	case "module":
 		if len(names) >= 2 {
-			return "module." + names[0] + ".output." + names[1]
+			return "module." + names[0] + outputInfix + names[1]
 		}
 		if len(names) == 1 {
-			return "module." + names[0] + ".output.*"
+			return "module." + names[0] + outputInfix + "*"
 		}
 	case "data", "ephemeral":
 		if len(names) >= 2 {

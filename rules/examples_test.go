@@ -17,40 +17,35 @@ var update = flag.Bool("update", false, "rewrite examples/expected.txt")
 // TestExamples runs every rule over the end-to-end fixture and compares the findings with
 // examples/expected.txt, which `make e2e` also checks against real TFLint output.
 func TestExamples(t *testing.T) {
-	root := filepath.Join("..", "examples")
-	dirs := map[string]string{"live/prod": "root", "live/state": "root", "modules/queue": "shared"}
+	// The same working folder, file names, and patterns as in real TFLint, so a rule that looks
+	// in the wrong folder fails here.
+	t.Chdir(filepath.Join("..", "examples"))
+	sharedPatterns, rootPatterns = []string{"modules/*"}, []string{"live/*"}
+	t.Cleanup(func() { sharedPatterns, rootPatterns = nil, nil })
 	var lines []string
-	for dir, kind := range dirs {
+	for _, dir := range []string{"live/prod", "live/state", "modules/queue"} {
 		files := map[string]string{}
-		matches, _ := filepath.Glob(filepath.Join(root, dir, "*.tf"))
+		matches, _ := filepath.Glob(filepath.Join(dir, "*.tf"))
 		for _, f := range matches {
 			b, err := os.ReadFile(f)
 			if err != nil {
 				t.Fatal(err)
 			}
-			files[filepath.Base(f)] = string(b)
+			files[f] = string(b)
 		}
-		sharedPatterns, rootPatterns = nil, nil
-		if kind == "shared" {
-			sharedPatterns = []string{"."}
-		} else {
-			rootPatterns = []string{"."}
-		}
-		readFile = func(name string) ([]byte, error) { return os.ReadFile(filepath.Join(root, dir, name)) }
 		for _, rule := range All() {
 			runner := helper.TestRunner(t, files)
 			if err := rule.Check(runner); err != nil {
 				t.Fatalf("%s %s: %s", dir, rule.Name(), err)
 			}
 			for _, issue := range runner.Issues {
-				lines = append(lines, fmt.Sprintf("%s/%s:%d %s", dir, issue.Range.Filename, issue.Range.Start.Line, rule.Name()))
+				lines = append(lines, fmt.Sprintf("%s:%d %s", filepath.ToSlash(issue.Range.Filename), issue.Range.Start.Line, rule.Name()))
 			}
 		}
 	}
-	sharedPatterns, rootPatterns, readFile = nil, nil, os.ReadFile
 	sort.Strings(lines)
 	got := strings.Join(lines, "\n") + "\n"
-	path := filepath.Join(root, "expected.txt")
+	path := "expected.txt"
 	if *update {
 		if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
 			t.Fatal(err)

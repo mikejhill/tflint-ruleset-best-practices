@@ -151,3 +151,17 @@ resource "aws_route53_record" "web" {
 output "web_ip" {
   value = aws_eip.web[0].public_ip # output_unguarded_index
 }
+
+# Rules must skip these blocks: they name addresses and create nothing.
+moved {
+  from = aws_eip.server
+  to   = aws_eip.web
+}
+
+removed {
+  from = aws_iam_policy.iam_policy
+
+  lifecycle {
+    destroy = false
+  }
+}

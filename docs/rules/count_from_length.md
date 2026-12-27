@@ -1,6 +1,6 @@
 # count_from_length
 
-Reports when `count` on a resource, data source, or module call is computed from `length()`: directly, in arithmetic, as a function argument, or as a branch of a conditional. `length()` inside a condition (`length(x) > 0 ? 1 : 0`) is a toggle and is not reported.
+Reports when `count` on a resource, data source, or module call is computed from `length()`: directly, in arithmetic, as a function argument, or as a branch of a conditional. `length()` inside a condition (`length(x) > 0 ? 1 : 0`) is a toggle and is not reported, and neither is a count that can only be 0 or 1, such as `min(1, length(x))`, `signum(length(x))`, or `length(x) % 2`.
 
 Applies to: every module.
 

@@ -134,6 +134,9 @@ func TestFixedLengthCounts(t *testing.T) {
 	for count, want := range map[string]int{
 		"try(length([var.names[0]]), 0)":                    0,
 		"signum(length(var.names))":                         0,
+		"length(var.names) % 2":                             0,
+		"length(var.names) % 3":                             1,
+		"5 % length(var.names)":                             1,
 		"length([var.a, var.b])":                            0,
 		"try(1, length(var.names))":                         0,
 		"try(var.n, length(var.names))":                     0,

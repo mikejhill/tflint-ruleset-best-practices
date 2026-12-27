@@ -27,4 +27,4 @@ module "part" {
 
 ## How to fix
 
-The rule proves the gate is off: it follows parentheses, `&&`, `||`, conditionals whose false branch is empty (`0`, `false`, `{}`, `[]`, `toset([])`, `tomap({})`, `tolist([])`), and locals. `null` is not empty, because a child's non-nullable `create` turns `null` into `true`. Anything cleverer (functions, negation, `for` filters) is reported; rewrite it in one of the forms above.
+The rule proves the gate is off: it follows parentheses, `&&`, `||`, conditionals whose false branch is empty (`0`, `false`, `{}`, `[]`, `toset([])`, `tomap({})`, `tolist([])`, `merge`, `concat`, and `length` of empty values), and locals. `null` is not empty, because a child's non-nullable `create` turns `null` into `true`. Anything cleverer (other functions, negation, `for` filters) is reported; rewrite it in one of the forms above.

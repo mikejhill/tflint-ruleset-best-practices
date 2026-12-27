@@ -167,7 +167,15 @@ func countIsLength(expr hclsyntax.Expression) bool {
 		return countIsLength(e.TrueResult) || countIsLength(e.FalseResult)
 	case *hclsyntax.BinaryOpExpr:
 		switch e.Op {
-		case hclsyntax.OpAdd, hclsyntax.OpSubtract, hclsyntax.OpMultiply, hclsyntax.OpDivide, hclsyntax.OpModulo:
+		case hclsyntax.OpModulo:
+			// length(x) % 2 creates at most one instance: a toggle.
+			if v, d := e.RHS.Value(nil); !d.HasErrors() && v.Type() == cty.Number && v.IsKnown() && !v.IsNull() {
+				if f, _ := v.AsBigFloat().Float64(); f >= -2 && f <= 2 {
+					return false
+				}
+			}
+			return countIsLength(e.LHS) || countIsLength(e.RHS)
+		case hclsyntax.OpAdd, hclsyntax.OpSubtract, hclsyntax.OpMultiply, hclsyntax.OpDivide:
 			return countIsLength(e.LHS) || countIsLength(e.RHS)
 		}
 	}

@@ -56,7 +56,7 @@ A static dependency graph is built per module. See [How it works](../design.md#d
 
 1. **Direct**: `B` references the whole of `T` (`T.id`, `T[*].id`) anywhere in its arguments, nested blocks or `dynamic` blocks. A reference to one instance (`T[0].id`) waits for that instance only, so it does not make `depends_on = [T]` redundant, unless `T` can have at most one instance: `count` is `0`, `1`, or a conditional that picks between them, directly or through locals (`count = local.create ? 1 : 0`). Then `T[0]` is the whole of `T`.
 2. **Duplicate**: the same entry (instance keys included) appears earlier in the same list.
-3. **Transitive** (configurable): `T` is reachable from `B` through other references, locals, or other `depends_on` entries. `B`'s own `depends_on` entries for `T` are excluded from the search.
+3. **Transitive** (configurable): `T` is reachable from `B` through other references, locals, or other `depends_on` entries. A path through a module call or one of its outputs follows the call's `count`, `for_each`, and `depends_on`, because everything in the module waits for them. `B`'s own `depends_on` entries for `T` are excluded from the search.
 
 Removing every flagged entry at once is safe. In an acyclic graph, an edge implied by another path can be dropped without changing reachability, even when several such edges are dropped together.
 
