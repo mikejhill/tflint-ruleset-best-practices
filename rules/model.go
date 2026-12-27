@@ -166,14 +166,19 @@ func (b *Block) Address() string {
 }
 
 func (m *Module) build() {
-	for _, b := range m.Blocks {
-		if b.Type == "locals" {
+	// An override file replaces a local, whichever file comes first by name.
+	for _, override := range []bool{false, true} {
+		for _, b := range m.Blocks {
+			if b.Type != "locals" || isOverrideFile(b.File) != override {
+				continue
+			}
 			for name, a := range b.Body.Attributes {
 				m.nodes["local."+name] = true
 				m.locals["local."+name] = a.Expr
 			}
-			continue
 		}
+	}
+	for _, b := range m.Blocks {
 		if addr := b.Address(); addr != "" {
 			m.nodes[addr] = true
 		}
