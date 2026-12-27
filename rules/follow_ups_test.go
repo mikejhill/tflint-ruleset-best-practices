@@ -43,6 +43,35 @@ resource "terraform_data" "user" {
 	}
 }
 
+// depends_on = [module.x.out] waits for one output, never for the whole of module.x.
+func TestDependsOnOneOutput(t *testing.T) {
+	for name, c := range map[string]struct {
+		bridge, user string
+		issues       int
+	}{
+		"bridge call": {`module "bridge" {
+  source     = "./part"
+  depends_on = [module.base.name]
+}`, "input = module.bridge.name\n  depends_on = [module.base]", 0},
+		"bridge resource": {`resource "terraform_data" "bridge" {
+  depends_on = [module.base.name]
+}`, "input = terraform_data.bridge.id\n  depends_on = [module.base]", 0},
+		"both forms":  {"", "depends_on = [module.base.name, module.base]", 0},
+		"same output": {"", "depends_on = [module.base.name, module.base.name]", 1},
+		"used output": {"", "input = module.base.name\n  depends_on = [module.base.name]", 1},
+		"call named output": {`module "output" {
+  source     = "./part"
+  depends_on = [module.base]
+}`, "input = module.output.name\n  depends_on = [module.base]", 1},
+	} {
+		src := "module \"base\" {\n  source = \"./part\"\n}\n\n" + c.bridge +
+			"\n\nresource \"terraform_data\" \"user\" {\n  " + c.user + "\n}\n"
+		if got := issueLines(t, NewDependsOnRedundantRule(), src); len(got) != c.issues {
+			t.Errorf("%s: issues on lines %v, want %d", name, got, c.issues)
+		}
+	}
+}
+
 func TestRedundantBesideTheCall(t *testing.T) {
 	src := `
 resource "aws_s3_bucket" "this" {
@@ -87,6 +116,7 @@ func TestEmptyCallsAreOff(t *testing.T) {
 		"for_each = var.create ? var.x : merge({}, {})":         0,
 		"for_each = var.create ? var.x : toset(concat([], []))": 0,
 		"for_each = var.create ? var.x : merge({}, var.x)":      1,
+		`count = var.create ? 1 : length(true ? 0 : "a")`:       1,
 		"count = var.create ? 1 : length([1])":                  1,
 	} {
 		src := "resource \"aws_sqs_queue\" \"this\" {\n  " + gate + "\n}\n"

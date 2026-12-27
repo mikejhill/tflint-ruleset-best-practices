@@ -207,9 +207,9 @@ func (g *graph) pathTo(from *node, target string) []string {
 // declaredBy returns the address of the block or local behind an edge: the resource of an
 // instance, or the call of a module output.
 func declaredBy(addr string) string {
-	if strings.HasPrefix(addr, "module.") {
-		call, _, _ := strings.Cut(addr, outputInfix)
-		return call
+	if rest, ok := strings.CutPrefix(addr, "module."); ok {
+		name, _, _ := strings.Cut(rest, ".")
+		return "module." + name
 	}
 	return strings.TrimSuffix(addr, instanceSuffix)
 }
@@ -662,7 +662,11 @@ func dependsOnAddr(tr hcl.Traversal) string {
 	names := attrNames(tr[1:])
 	switch root {
 	case "module":
-		if len(names) >= 1 {
+		if len(names) >= 2 {
+			// One output waits only for what that output needs, not for the whole module.
+			return "module." + names[0] + outputInfix + names[1]
+		}
+		if len(names) == 1 {
 			return "module." + names[0]
 		}
 	case "data", "ephemeral":
