@@ -188,9 +188,10 @@ resource "aws_sqs_queue" "dead_letter" {
 // Locals that each read the two before them must not be followed once per path.
 func TestLocalChainsAreFollowedOnce(t *testing.T) {
 	var sb strings.Builder
-	sb.WriteString("locals {\n  n0 = 1\n  n1 = 0\n  b0 = var.a\n  b1 = var.b\n")
+	sb.WriteString("locals {\n  n0 = 1\n  n1 = 0\n  b0 = var.a\n  b1 = var.b\n  m0 = {}\n  m1 = {}\n")
 	for i := 2; i < 60; i++ {
 		fmt.Fprintf(&sb, "  n%d = var.x ? local.n%d : local.n%d\n", i, i-1, i-2)
+		fmt.Fprintf(&sb, "  m%d = merge(local.m%d, local.m%d)\n", i, i-1, i-2)
 		fmt.Fprintf(&sb, "  b%d = local.b%d && local.b%d\n", i, i-1, i-2)
 	}
 	sb.WriteString(`}
@@ -203,6 +204,10 @@ resource "aws_lambda_function" "this" {
   count      = var.create && local.b59 ? 1 : 0
   role       = aws_iam_role.this[0].arn
   depends_on = [aws_iam_role.this]
+}
+
+resource "aws_sqs_queue" "this" {
+  for_each = local.m59
 }
 `)
 	if got := issueLines(t, NewDependsOnRedundantRule(), sb.String()); len(got) != 1 {

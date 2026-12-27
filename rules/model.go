@@ -39,11 +39,13 @@ type Module struct {
 	// locals maps local.<name> to its expression.
 	locals map[string]hclsyntax.Expression
 	// Results per local, so locals that share others are followed once: switchRefs,
-	// onWithCreate, conditionRefs, and OffWhen (keyed by variable and local).
+	// onWithCreate, conditionRefs, OffWhen (keyed by variable and local), and unknownKey and
+	// unknownElement.
 	switches   map[string]map[string]bool
 	createOn   map[string]bool
 	conditions map[string]map[string]bool
 	off        map[string]bool
+	unknown    map[string]string
 	// comments maps file name to the set of line numbers that hold a comment.
 	comments map[string]map[int]bool
 }
@@ -73,6 +75,7 @@ func LoadModule(runner tflint.Runner) (*Module, error) {
 		createOn:      map[string]bool{},
 		conditions:    map[string]map[string]bool{},
 		off:           map[string]bool{},
+		unknown:       map[string]string{},
 		comments:      map[string]map[int]bool{},
 	}
 	for _, name := range names {

@@ -353,7 +353,7 @@ func (r *ForEachUnknownKeyRule) Check(runner tflint.Runner) error {
 			if a == nil || !gatedKinds[b.Type] {
 				continue
 			}
-			addr := m.unknownKey(a.Expr, nil)
+			addr := m.unknownKey(a.Expr)
 			if addr == "" {
 				continue
 			}
@@ -368,28 +368,28 @@ func (r *ForEachUnknownKeyRule) Check(runner tflint.Runner) error {
 }
 
 // unknownKey returns the computed attribute that a for_each value's keys come from, or "".
-func (m *Module) unknownKey(expr hclsyntax.Expression, seen map[string]bool) string {
+func (m *Module) unknownKey(expr hclsyntax.Expression) string {
 	switch e := unparen(expr).(type) {
 	case *hclsyntax.ConditionalExpr:
-		if a := m.unknownKey(e.TrueResult, seen); a != "" {
+		if a := m.unknownKey(e.TrueResult); a != "" {
 			return a
 		}
-		return m.unknownKey(e.FalseResult, seen)
+		return m.unknownKey(e.FalseResult)
 	case *hclsyntax.FunctionCallExpr:
 		switch e.Name {
 		case "toset":
 			if len(e.Args) == 1 {
-				return m.unknownElement(e.Args[0], seen)
+				return m.unknownElement(e.Args[0])
 			}
 		case "merge", "tomap":
 			for _, arg := range e.Args {
-				if a := m.unknownKey(arg, seen); a != "" {
+				if a := m.unknownKey(arg); a != "" {
 					return a
 				}
 			}
 		case "zipmap":
 			if len(e.Args) == 2 {
-				return m.unknownElement(e.Args[0], seen)
+				return m.unknownElement(e.Args[0])
 			}
 		}
 	case *hclsyntax.ObjectConsExpr:
@@ -410,17 +410,21 @@ func (m *Module) unknownKey(expr hclsyntax.Expression, seen map[string]bool) str
 			return m.computed(e.KeyExpr, e.ValVar, m.collection(e.CollExpr))
 		}
 	case *hclsyntax.ScopeTraversalExpr:
-		if key, le, ok := m.localTarget(e); ok && !seen[key] {
-			next := copySet(seen)
-			next[key] = true
-			return m.unknownKey(le, next)
+		if key, le, ok := m.localTarget(e); ok {
+			cached := "key " + key
+			if done, ok := m.unknown[cached]; ok {
+				return done
+			}
+			m.unknown[cached] = "" // ends cycles
+			m.unknown[cached] = m.unknownKey(le)
+			return m.unknown[cached]
 		}
 	}
 	return ""
 }
 
 // unknownElement returns the computed attribute an element of a list or set comes from, or "".
-func (m *Module) unknownElement(expr hclsyntax.Expression, seen map[string]bool) string {
+func (m *Module) unknownElement(expr hclsyntax.Expression) string {
 	switch e := unparen(expr).(type) {
 	case *hclsyntax.TupleConsExpr:
 		for _, x := range e.Exprs {
@@ -442,24 +446,28 @@ func (m *Module) unknownElement(expr hclsyntax.Expression, seen map[string]bool)
 			return m.computed(e.ValExpr, e.ValVar, m.collection(e.CollExpr))
 		}
 	case *hclsyntax.ConditionalExpr:
-		if a := m.unknownElement(e.TrueResult, seen); a != "" {
+		if a := m.unknownElement(e.TrueResult); a != "" {
 			return a
 		}
-		return m.unknownElement(e.FalseResult, seen)
+		return m.unknownElement(e.FalseResult)
 	case *hclsyntax.FunctionCallExpr:
 		switch e.Name {
 		case "toset", "tolist", "concat", "compact", "distinct", "flatten", "sort", "setunion":
 			for _, arg := range e.Args {
-				if a := m.unknownElement(arg, seen); a != "" {
+				if a := m.unknownElement(arg); a != "" {
 					return a
 				}
 			}
 		}
 	case *hclsyntax.ScopeTraversalExpr:
-		if key, le, ok := m.localTarget(e); ok && !seen[key] {
-			next := copySet(seen)
-			next[key] = true
-			return m.unknownElement(le, next)
+		if key, le, ok := m.localTarget(e); ok {
+			cached := "element " + key
+			if done, ok := m.unknown[cached]; ok {
+				return done
+			}
+			m.unknown[cached] = "" // ends cycles
+			m.unknown[cached] = m.unknownElement(le)
+			return m.unknown[cached]
 		}
 	}
 	return ""
