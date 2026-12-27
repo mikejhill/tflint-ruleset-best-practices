@@ -634,13 +634,3 @@ func unparen(expr hclsyntax.Expression) hclsyntax.Expression {
 		expr = p.Expression
 	}
 }
-
-// sortedKeys returns a set's members in order.
-func sortedKeys(s map[string]bool) []string {
-	out := make([]string, 0, len(s))
-	for k := range s {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}

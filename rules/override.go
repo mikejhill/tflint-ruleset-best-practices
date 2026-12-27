@@ -73,9 +73,10 @@ func dropReplaced(base, over *hclsyntax.Body) *hclsyntax.Body {
 		kind := blockKind(nb)
 		replaced[kind] = nb
 		// A backend and a cloud block exclude each other.
-		if kind == "backend" {
+		switch kind {
+		case "backend":
 			replaced["cloud"] = nb
-		} else if kind == "cloud" {
+		case "cloud":
 			replaced["backend"] = nb
 		}
 	}
