@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/mikejhill/tflint-ruleset-best-practices/compare/v0.1.0...v0.1.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* treat [0] of a count-gated object as the whole object ([#15](https://github.com/mikejhill/tflint-ruleset-best-practices/issues/15)) ([dc43a32](https://github.com/mikejhill/tflint-ruleset-best-practices/commit/dc43a32efdae4ee6a9c367feb36974a7105cceea))
+
 ## 0.1.0 (2026-12-09)
 
 
