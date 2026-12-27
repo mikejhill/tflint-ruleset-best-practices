@@ -4,9 +4,9 @@ A [TFLint](https://github.com/terraform-linters/tflint) plugin that enforces Ter
 
 It covers three layers:
 
-- **Every module:** `depends_on` hygiene, naming, `count` vs `for_each`, hardcoded ARNs and AMI IDs, remote state, and secret defaults.
-- **Shared modules (libraries):** a master `create` switch that turns the whole module off, a `create_*` switch for each optional resource, no provider or backend configuration, minimum-only version constraints, and generated docs.
-- **Root configurations (where plan and apply run):** state in a remote backend.
+- **Every module:** `depends_on` hygiene, naming, `count` and `for_each` keys, hardcoded ARNs and AMI IDs, secrets kept out of state and logs, plans that repeat, and escape hatches such as provisioners.
+- **Shared modules (libraries):** a master `create` switch that turns the whole module off, a `create_*` switch for each optional resource, no provider or backend configuration, minimum-only version constraints, a small explicit interface, and generated docs.
+- **Root configurations (where plan and apply run):** state in a remote backend with locking, and bounded versions.
 
 Rules run before `plan`, need no credentials or provider downloads, and fit editors, pre-commit, and CI.
 
@@ -26,6 +26,16 @@ Every rule is enabled with severity `error`. See [docs/rules](docs/rules/README.
 | [hardcoded_ami_id](docs/rules/hardcoded_ami_id.md) | all | Literal AMI IDs |
 | [remote_state_data_source](docs/rules/remote_state_data_source.md) | all | `terraform_remote_state` |
 | [sensitive_variable_default](docs/rules/sensitive_variable_default.md) | all | Sensitive variables with defaults |
+| [secret_variable_not_sensitive](docs/rules/secret_variable_not_sensitive.md) | all | Variables whose name says they carry a secret, without `sensitive` or `ephemeral` |
+| [secret_data_source](docs/rules/secret_data_source.md) | all | Data sources that store the secret they read in state |
+| [variable_type_any](docs/rules/variable_type_any.md) | all | Variable types that contain `any` |
+| [for_each_unknown_key](docs/rules/for_each_unknown_key.md) | all | `for_each` keys taken from a resource's `id` or `arn` |
+| [output_unguarded_index](docs/rules/output_unguarded_index.md) | all | Outputs that read `[0]` of an object whose `count` can be 0 |
+| [nondeterministic_function](docs/rules/nondeterministic_function.md) | all | `timestamp()`, `uuid()`, and similar in resources and module inputs |
+| [ignore_changes_all](docs/rules/ignore_changes_all.md) | all | `lifecycle { ignore_changes = all }` |
+| [provisioner](docs/rules/provisioner.md) | all | `provisioner` blocks |
+| [null_resource](docs/rules/null_resource.md) | all | `null_resource` and `null_data_source` |
+| [external_data_source](docs/rules/external_data_source.md) | all | `data "external"`, which runs a local program during planning |
 | [shared_module_create_variable](docs/rules/shared_module_create_variable.md) | shared | Missing or loose `variable "create"` |
 | [shared_module_create_gate](docs/rules/shared_module_create_gate.md) | shared | Blocks that exist when `create = false` |
 | [shared_module_create_flag](docs/rules/shared_module_create_flag.md) | shared | `create_*` variables that switch nothing off |
@@ -34,7 +44,14 @@ Every rule is enabled with severity `error`. See [docs/rules](docs/rules/README.
 | [shared_module_backend](docs/rules/shared_module_backend.md) | shared | `backend` and `cloud` blocks |
 | [shared_module_version_floor](docs/rules/shared_module_version_floor.md) | shared | Version constraints that are not `>=` minimums |
 | [shared_module_readme](docs/rules/shared_module_readme.md) | shared | README without terraform-docs markers |
+| [shared_module_nullable_variable](docs/rules/shared_module_nullable_variable.md) | shared | Variables with a default that a caller's `null` replaces |
+| [shared_module_output_object](docs/rules/shared_module_output_object.md) | shared | Outputs that expose a whole resource, data source, or module |
+| [shared_module_parent_source](docs/rules/shared_module_parent_source.md) | shared | Module calls whose source starts with `../` |
+| [shared_module_environment_switch](docs/rules/shared_module_environment_switch.md) | shared | Behaviour that depends on the environment's name |
+| [shared_module_workspace](docs/rules/shared_module_workspace.md) | shared | `terraform.workspace` |
 | [root_module_backend](docs/rules/root_module_backend.md) | root | No remote backend |
+| [root_module_version_ceiling](docs/rules/root_module_version_ceiling.md) | root | Terraform or provider constraints with no upper bound |
+| [root_module_state_lock](docs/rules/root_module_state_lock.md) | root | S3 backends that do not lock state |
 
 ## Install
 
@@ -89,6 +106,8 @@ plugin "aws" {
 }
 ```
 
+No rule repeats one of the Terraform ruleset. Related rules check different things: `terraform_typed_variables` asks for a type and `variable_type_any` for an exact one; `terraform_required_version` and `terraform_required_providers` ask for a constraint and `root_module_version_ceiling` for an upper bound.
+
 Pair TFLint with `terraform fmt -check -recursive`, `terraform validate`, `terraform test`, and a security scanner such as Trivy or Checkov.
 
 ## Configure
@@ -114,8 +133,9 @@ Suppress one finding where the exception is deliberate, and say why:
 ## Limitations
 
 - Rules analyze native syntax (`*.tf`). JSON configuration (`*.tf.json`) is only consulted so that rules reporting something missing (`variable "create"`, a backend) do not fire when JSON declares it.
-- TFLint does not pass OpenTofu `*.tofu` files to plugins. In a folder that has any, `depends_on_redundant` and the rules reporting something missing stay silent, because the effective configuration is unknown.
-- Override files (`*_override.tf`) are read as ordinary files, not merged.
+- TFLint does not pass OpenTofu `*.tofu` files to plugins. In a folder that has any, `depends_on_redundant` and the rules reporting something missing stay silent, because the effective configuration is unknown. Other rules still check a `.tf` file that a `.tofu` file with the same name replaces, because Terraform reads it.
+- Override files (`*_override.tf`) are merged into the blocks they override, as in Terraform. `depends_on_redundant` skips overridden objects instead.
+- Some rules reject valid Terraform on purpose, because a better way nearly always exists: `variable_type_any`, `provisioner`, `null_resource`, `external_data_source`, `ignore_changes_all`, `shared_module_parent_source`, and `shared_module_workspace`. For a real exception, add `# tflint-ignore: <rule> # <reason>`, or disable the rule.
 - Each module is analyzed alone. References stop at module boundaries. Scope globs match the module's own folder, also for child modules TFLint calls with `call_module_type`. Check child modules with `tflint --recursive --config "$(pwd)/.tflint.hcl"`, which runs every module folder with the scope globs resolved from where TFLint starts.
 
 ## Design

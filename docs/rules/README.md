@@ -16,6 +16,16 @@ All rules are enabled by default with severity `error`. Disable or tune them in 
 | [hardcoded_ami_id](hardcoded_ami_id.md) | Literal AMI IDs | no |
 | [remote_state_data_source](remote_state_data_source.md) | `terraform_remote_state` data sources | no |
 | [sensitive_variable_default](sensitive_variable_default.md) | Sensitive variables with a default value | no |
+| [secret_variable_not_sensitive](secret_variable_not_sensitive.md) | Variables whose name says they carry a secret, without `sensitive` or `ephemeral` | no |
+| [secret_data_source](secret_data_source.md) | Data sources that store the secret they read in state | no |
+| [variable_type_any](variable_type_any.md) | Variable types that contain `any` | no |
+| [for_each_unknown_key](for_each_unknown_key.md) | `for_each` keys taken from a resource's `id` or `arn` | no |
+| [output_unguarded_index](output_unguarded_index.md) | Outputs that read `[0]` of an object whose `count` can be 0 | no |
+| [nondeterministic_function](nondeterministic_function.md) | `timestamp()`, `uuid()`, and similar in resources and module inputs | no |
+| [ignore_changes_all](ignore_changes_all.md) | `lifecycle { ignore_changes = all }` | no |
+| [provisioner](provisioner.md) | `provisioner` blocks | no |
+| [null_resource](null_resource.md) | `null_resource` and `null_data_source` | no |
+| [external_data_source](external_data_source.md) | `data "external"`, which runs a local program on every plan | no |
 
 ## Shared modules
 
@@ -31,6 +41,11 @@ Run only in folders matched by the plugin's `shared_modules` patterns.
 | [shared_module_backend](shared_module_backend.md) | `backend` and `cloud` blocks |
 | [shared_module_version_floor](shared_module_version_floor.md) | Version constraints that are not pure minimums |
 | [shared_module_readme](shared_module_readme.md) | Missing README with terraform-docs markers |
+| [shared_module_nullable_variable](shared_module_nullable_variable.md) | Variables with a default that a caller's `null` replaces |
+| [shared_module_output_object](shared_module_output_object.md) | Outputs that expose a whole resource, data source, or module |
+| [shared_module_parent_source](shared_module_parent_source.md) | Module calls whose source starts with `../` |
+| [shared_module_environment_switch](shared_module_environment_switch.md) | Behaviour that depends on the environment's name |
+| [shared_module_workspace](shared_module_workspace.md) | `terraform.workspace` |
 
 ## Root configurations
 
@@ -39,3 +54,5 @@ Run only in folders matched by the plugin's `root_modules` patterns.
 | Rule | Reports |
 | --- | --- |
 | [root_module_backend](root_module_backend.md) | No remote backend (local state) |
+| [root_module_version_ceiling](root_module_version_ceiling.md) | Terraform or provider constraints with no upper bound |
+| [root_module_state_lock](root_module_state_lock.md) | S3 backends that do not lock state |

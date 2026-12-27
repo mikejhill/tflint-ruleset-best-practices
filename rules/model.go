@@ -26,7 +26,7 @@ func (b *Block) Attr(name string) *hclsyntax.Attribute {
 // Module is the parsed content of the module under inspection.
 type Module struct {
 	Blocks []*Block
-	// JSON records what the module's JSON files declare ("backend", or "*" when a file
+	// JSON records what the module's JSON files declare ("terraform", "backend", or "*" when a file
 	// could not be read), and JSONVariables their variable names. Rules that report something
 	// missing stay quiet when it may be declared there.
 	JSON          map[string]bool
@@ -39,11 +39,14 @@ type Module struct {
 	// locals maps local.<name> to its expression.
 	locals map[string]hclsyntax.Expression
 	// Results per local, so locals that share others are followed once: switchRefs,
-	// onWithCreate, conditionRefs, and OffWhen (keyed by variable and local).
+	// onWithCreate, conditionRefs, OffWhen (keyed by variable and local), and unknownKey and
+	// unknownElement.
 	switches   map[string]map[string]bool
 	createOn   map[string]bool
 	conditions map[string]map[string]bool
 	off        map[string]bool
+	unknown    map[string]string
+	constants  map[string]*constantValue
 	// comments maps file name to the set of line numbers that hold a comment.
 	comments map[string]map[int]bool
 }
@@ -73,6 +76,8 @@ func LoadModule(runner tflint.Runner) (*Module, error) {
 		createOn:      map[string]bool{},
 		conditions:    map[string]map[string]bool{},
 		off:           map[string]bool{},
+		unknown:       map[string]string{},
+		constants:     map[string]*constantValue{},
 		comments:      map[string]map[int]bool{},
 	}
 	for _, name := range names {
@@ -87,6 +92,7 @@ func LoadModule(runner tflint.Runner) (*Module, error) {
 			m.Blocks = append(m.Blocks, &Block{Type: b.Type, Labels: b.Labels, Body: b.Body, Def: b.DefRange(), File: name})
 		}
 	}
+	m.Blocks = mergeOverrides(m.Blocks)
 	m.build()
 	return m, nil
 }
@@ -126,6 +132,7 @@ func (m *Module) readJSON(body hcl.Body) {
 			m.JSONVariables[b.Labels[0]] = true
 			continue
 		}
+		m.JSON["terraform"] = true
 		inner, _, diags := b.Body.PartialContent(&hcl.BodySchema{Blocks: []hcl.BlockHeaderSchema{
 			{Type: "backend", LabelNames: []string{"type"}},
 			{Type: "cloud"},
@@ -166,12 +173,8 @@ func (b *Block) Address() string {
 }
 
 func (m *Module) build() {
-	// An override file replaces a local, whichever file comes first by name.
-	for _, override := range []bool{false, true} {
-		for _, b := range m.Blocks {
-			if b.Type != "locals" || isOverrideFile(b.File) != override {
-				continue
-			}
+	for _, b := range m.Blocks {
+		if b.Type == "locals" {
 			for name, a := range b.Body.Attributes {
 				m.nodes["local."+name] = true
 				m.locals["local."+name] = a.Expr

@@ -53,6 +53,5 @@ Candidates, each to be added only when it can meet principle 1:
 - Resource renames without a `moved` block (needs git history or state).
 - Provider-configuration edges in the dependency graph, to find more redundant `depends_on`.
 - `validation` blocks for inputs with constrained values.
-- Variables and outputs that carry secrets without `sensitive` or `ephemeral`.
 - Hardcoded regions and availability zones.
 - Equivalent hardcoded-identifier rules for Azure subscription IDs and Google project IDs.
