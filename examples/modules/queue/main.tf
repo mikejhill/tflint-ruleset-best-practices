@@ -66,3 +66,9 @@ module "alarms" {
 output "queue" {
   value = try(aws_sqs_queue.this[0], null) # shared_module_output_object
 }
+
+# Rules must skip this block: it names addresses and creates nothing.
+moved {
+  from = aws_sqs_queue.sqs_queue
+  to   = aws_sqs_queue.this
+}

@@ -29,12 +29,13 @@ The `depends_on_*` rules build a static graph per module:
 | Node | Outgoing edges |
 | --- | --- |
 | `resource`, `data`, `ephemeral` | References in arguments, nested blocks, and `dynamic` blocks (iterator names excluded), plus `depends_on` |
-| `module` call | `depends_on` only. Inputs order only the child objects that read them, and `count`/`for_each` do not delay the child's data-source reads the way `depends_on` does |
+| `module` call | `depends_on`; for a path that passes through the call or one of its outputs, also `count` and `for_each`, because Terraform expands the call before anything inside it. Inputs order only the child objects that read them, and `count`/`for_each` do not delay the child's data-source reads the way `depends_on` does |
 | `local` | References in its expression |
-| `var.*`, module outputs, anything outside the module | None (leaf) |
+| Output of a `module` call | Those of the call |
+| `var.*`, anything outside the module | None (leaf) |
 
 - A reference to `module.x.out` waits only for that output, so it never makes `depends_on = [module.x]` redundant.
-- A module call's input references order only the child objects that read those inputs, so they never make the call's own `depends_on` redundant, and paths do not pass through them.
+- A module call's input references order only the child objects that read those inputs, so they never make the call's own `depends_on` redundant, and paths pass only through its `count`, `for_each`, and `depends_on`.
 - A data source's `depends_on` also decides when it is read. Only a duplicate or a direct reference to the same managed resource makes an entry redundant there; paths through locals or other objects do not.
 - Objects that an override file also declares are skipped, and paths do not pass through them, because Terraform merges the two declarations. When the module folder holds configuration the plugin never sees (a JSON override, or any OpenTofu `.tofu` file), or cannot be listed, the rule is silent.
 - A reference to one instance (`x.r[0].id`) waits for that instance only, while `depends_on = [x.r]` waits for every instance, so instance references never make a whole-object entry redundant. The exception is `x.r[0]` when `count` is provably 0 or 1 (`local.create ? 1 : 0`): that is the only instance, so it counts as the whole object. Paths still continue through the instance to what `x.r`'s configuration references.
@@ -44,7 +45,7 @@ The `depends_on_*` rules build a static graph per module:
 
 ## Create switches
 
-A shared module's `create_gate` check proves, syntactically, that each gate expression is empty when `var.create` is false. It follows parentheses, `&&`, `||`, conditionals whose false branch is empty (`0`, `false`, `{}`, `[]`, `toset([])`, `tomap({})`, `tolist([])`), and locals. Anything it cannot prove is reported, which pushes gates into a small set of readable forms.
+A shared module's `create_gate` check proves, syntactically, that each gate expression is empty when `var.create` is false. It follows parentheses, `&&`, `||`, conditionals whose false branch is empty (`0`, `false`, `{}`, `[]`, `toset([])`, `tomap({})`, `tolist([])`, `merge`, `concat`, and `length` of empty values), and locals. Anything it cannot prove is reported, which pushes gates into a small set of readable forms.
 
 ## Roadmap
 

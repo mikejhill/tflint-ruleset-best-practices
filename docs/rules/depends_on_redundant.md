@@ -56,12 +56,13 @@ A static dependency graph is built per module. See [How it works](../design.md#d
 
 1. **Direct**: `B` references the whole of `T` (`T.id`, `T[*].id`) anywhere in its arguments, nested blocks or `dynamic` blocks. A reference to one instance (`T[0].id`) waits for that instance only, so it does not make `depends_on = [T]` redundant, unless `T` can have at most one instance: `count` is `0`, `1`, or a conditional that picks between them, directly or through locals (`count = local.create ? 1 : 0`). Then `T[0]` is the whole of `T`.
 2. **Duplicate**: the same entry (instance keys included) appears earlier in the same list.
-3. **Transitive** (configurable): `T` is reachable from `B` through other references, locals, or other `depends_on` entries. `B`'s own `depends_on` entries for `T` are excluded from the search.
+3. **Transitive** (configurable): `T` is reachable from `B` through other references, locals, or other `depends_on` entries. A path through a module call or one of its outputs follows the call's `count`, `for_each`, and `depends_on`, because everything in the module waits for them. `B`'s own `depends_on` entries for `T` are excluded from the search.
 
 Removing every flagged entry at once is safe. In an acyclic graph, an edge implied by another path can be dropped without changing reachability, even when several such edges are dropped together.
 
 ### Not counted as references (conservative)
 
+- `depends_on = [module.m.out]` waits for that **output** only, so it never stands in for `depends_on = [module.m]`.
 - References to **module outputs** (`module.m.out`) do not imply `depends_on = [module.m]`, which waits for *every* object in the module.
 - A **module call's references** never make the call's own `depends_on` redundant: inputs order only the child objects that read them, and although `count` and `for_each` order the whole call, `depends_on` also keeps the child's data sources from reading at plan time.
 - On **data sources and ephemeral resources**, `depends_on` also decides when they are read or opened. Only duplicates and direct references to the same managed resource count; paths through locals or other objects do not.

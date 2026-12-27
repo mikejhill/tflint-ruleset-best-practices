@@ -47,6 +47,7 @@ func TestDependsOnAddr(t *testing.T) {
 		"aws_s3_bucket.b":             "aws_s3_bucket.b",
 		"data.aws_ami.x":              "data.aws_ami.x",
 		"module.net":                  "module.net",
+		"module.net.subnet_id":        "module.net.output.subnet_id",
 		"ephemeral.random_password.p": "ephemeral.random_password.p",
 		"var.x":                       "",
 		"local.x":                     "",

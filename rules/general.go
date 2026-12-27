@@ -2,6 +2,7 @@ package rules
 
 import (
 	"fmt"
+	"math/big"
 	"regexp"
 	"strings"
 
@@ -167,7 +168,16 @@ func countIsLength(expr hclsyntax.Expression) bool {
 		return countIsLength(e.TrueResult) || countIsLength(e.FalseResult)
 	case *hclsyntax.BinaryOpExpr:
 		switch e.Op {
-		case hclsyntax.OpAdd, hclsyntax.OpSubtract, hclsyntax.OpMultiply, hclsyntax.OpDivide, hclsyntax.OpModulo:
+		case hclsyntax.OpModulo:
+			// length(x) % 2 creates at most one instance: a toggle. Terraform returns the
+			// dividend for % 0.
+			if v, d := e.RHS.Value(nil); !d.HasErrors() && v.Type() == cty.Number && v.IsKnown() && !v.IsNull() {
+				if f := v.AsBigFloat(); f.Sign() != 0 && f.Cmp(big.NewFloat(-2)) >= 0 && f.Cmp(big.NewFloat(2)) <= 0 {
+					return false
+				}
+			}
+			return countIsLength(e.LHS) || countIsLength(e.RHS)
+		case hclsyntax.OpAdd, hclsyntax.OpSubtract, hclsyntax.OpMultiply, hclsyntax.OpDivide:
 			return countIsLength(e.LHS) || countIsLength(e.RHS)
 		}
 	}

@@ -575,6 +575,23 @@ func isEmpty(expr hcl.Expression) bool {
 		switch e.Name {
 		case "toset", "tomap", "tolist":
 			return len(e.Args) == 1 && isEmpty(e.Args[0])
+		case "length":
+			// Not isEmpty alone: length(true ? 0 : "a") measures the string "0".
+			if len(e.Args) != 1 || e.ExpandFinal {
+				return false
+			}
+			switch arg := e.Args[0].(type) {
+			case *hclsyntax.ObjectConsExpr, *hclsyntax.TupleConsExpr, *hclsyntax.FunctionCallExpr:
+				return isEmpty(arg)
+			}
+			return false
+		case "merge", "concat":
+			for _, a := range e.Args {
+				if !isEmpty(a) {
+					return false
+				}
+			}
+			return len(e.Args) > 0 && !e.ExpandFinal
 		}
 	}
 	// Constant expressions such as 1 - 1.

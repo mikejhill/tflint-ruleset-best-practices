@@ -91,9 +91,19 @@ func run(t *testing.T, src string, shared bool) []string {
 	return out
 }
 
+// inWorkingFolder fails the test when a rule looks for files outside the module's folder,
+// which is the working folder in these tests.
+func inWorkingFolder(t *testing.T, dir string) {
+	t.Helper()
+	if wd, err := os.Getwd(); err != nil || dir != wd {
+		t.Errorf("read %q, want the module folder %q (%v)", dir, wd, err)
+	}
+}
+
 func withReadme(t *testing.T, text string) {
 	t.Helper()
-	readFile = func(string) ([]byte, error) {
+	readFile = func(name string) ([]byte, error) {
+		inWorkingFolder(t, filepath.Dir(name))
 		if text == "" {
 			return nil, os.ErrNotExist
 		}
@@ -1074,10 +1084,7 @@ func (f fakeEntry) Type() os.FileMode          { return 0 }
 func (f fakeEntry) Info() (os.FileInfo, error) { return nil, os.ErrNotExist }
 
 func TestTofuOverrideSilencesRedundancy(t *testing.T) {
-	readDir = func(string) ([]os.DirEntry, error) {
-		return []os.DirEntry{fakeEntry{"main.tf"}, fakeEntry{"override.tofu"}}, nil
-	}
-	t.Cleanup(func() { readDir = os.ReadDir })
+	withDir(t, []string{"main.tf", "override.tofu"}, nil)
 	runner := helper.TestRunner(t, map[string]string{"main.tf": `
 resource "terraform_data" "a" {}
 
@@ -1131,7 +1138,8 @@ func TestFolderOfUsesStartFolder(t *testing.T) {
 
 func withDir(t *testing.T, names []string, err error) {
 	t.Helper()
-	readDir = func(string) ([]os.DirEntry, error) {
+	readDir = func(dir string) ([]os.DirEntry, error) {
+		inWorkingFolder(t, dir)
 		out := make([]os.DirEntry, len(names))
 		for i, n := range names {
 			out[i] = fakeEntry{n}
