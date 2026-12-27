@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/mikejhill/tflint-ruleset-best-practices/compare/v0.2.0...v0.2.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* follow module calls in depends_on paths and accept more empty gates ([#20](https://github.com/mikejhill/tflint-ruleset-best-practices/issues/20)) ([b4b5658](https://github.com/mikejhill/tflint-ruleset-best-practices/commit/b4b56582c2b15a120d1ea6331de922ddee5774f8))
+
 ## [0.2.0](https://github.com/mikejhill/tflint-ruleset-best-practices/compare/v0.1.1...v0.2.0) (2026-12-27)
 
 
