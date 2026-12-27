@@ -57,10 +57,11 @@ Every rule is enabled with severity `error`. See [docs/rules](docs/rules/README.
 
 Requires TFLint v0.50 or later. The `signature` attribute below needs v0.62 or later; drop it on older versions. Add the plugin to `.tflint.hcl` and run `tflint --init`:
 
+<!-- x-release-please-start-version -->
 ```hcl
 plugin "best-practices" {
   enabled = true
-  version = "0.1.0" # the latest release: github.com/mikejhill/tflint-ruleset-best-practices/releases
+  version = "0.2.1" # the latest release: github.com/mikejhill/tflint-ruleset-best-practices/releases
   source  = "github.com/mikejhill/tflint-ruleset-best-practices"
 
   # Refuse a release without a valid GitHub artifact attestation (TFLint v0.62+).
@@ -73,6 +74,7 @@ plugin "best-practices" {
   root_modules   = ["live/*", "live/*/*"]
 }
 ```
+<!-- x-release-please-end -->
 
 Every release carries GitHub artifact attestations. `signature = "attestation"` makes `tflint --init` refuse to install a release whose attestation does not verify.
 
