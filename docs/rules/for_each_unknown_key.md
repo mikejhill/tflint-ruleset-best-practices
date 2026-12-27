@@ -32,7 +32,7 @@ resource "aws_route_table_association" "this" {
 }
 ```
 
-New keys mean new addresses. If the instances already exist, add one `moved` block per key, or Terraform destroys and recreates them. Apply only when the plan shows "has moved" for every existing instance and destroys nothing:
+New keys mean new addresses. If the instances already exist, add one `moved` block per key, or Terraform destroys and recreates them. Apply only when the plan shows "has moved" or "(moved from ...)" for every existing instance, and destroys or replaces nothing:
 
 ```hcl
 moved {
