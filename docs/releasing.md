@@ -22,7 +22,7 @@ If a release run fails after the tag exists, rerun the build from the tag. It ne
 gh workflow run release.yml --ref vX.Y.Z
 ```
 
-If the release stopped because CI failed for a passing reason, rerun CI's failed jobs, then the release's. If the commit has no CI run, start one first with `gh workflow run ci.yml --ref vX.Y.Z`.
+If the release stopped because CI failed for a temporary reason, rerun CI's failed jobs, then the release's. If the commit has no CI run, start one with `gh workflow run ci.yml --ref vX.Y.Z`. Once it passes, start the release from the tag with the command above. The original run on `main` does not accept a CI run on the tag.
 
 The repository requires every action to be pinned to a full commit SHA, and a
 tag run uses the workflow file as it was at that tag. Tags whose `release.yml`
