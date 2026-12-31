@@ -112,10 +112,23 @@ jobs:
           path: release-files/
           if-no-files-found: error
 
-  github-release:
-    name: Attest, attach, and publish the release
+  # Nothing is published until CI has passed on exactly the built commit. The release
+  # PR's merge already started that run on main. The gate checks this run's commit, so
+  # it is skipped when the build hands off to a run from the tag.
+  require-ci:
+    name: CI
     needs: build
     if: always() && needs.build.result == 'success' && needs.build.outputs.deferred != 'true'
+    uses: mikejhill/workflows/.github/workflows/require-ci.yml@9ca144c4dd81da731d04e48ae1155753c721945a # v1.2.0
+    permissions:
+      actions: read
+
+  github-release:
+    name: Attest, attach, and publish the release
+    needs: [build, require-ci]
+    if: >-
+      always() && needs.build.result == 'success' &&
+      needs.build.outputs.deferred != 'true' && needs.require-ci.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
